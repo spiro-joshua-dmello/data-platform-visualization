@@ -1,8 +1,8 @@
 import type { Bounds, RenderType, LayerType } from "./types";
 import { useAppStore } from "./store";
 
-const UPLOAD_BASE = "http://localhost:8787";
-const BASE = "http://localhost:8787";
+const UPLOAD_BASE = import.meta.env.VITE_API_URL ?? "/canvas-api";
+const BASE = import.meta.env.VITE_API_URL ?? "/canvas-api";
 const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB per chunk
 const CHUNKED_THRESHOLD = 50 * 1024 * 1024; // use chunked for files > 50MB
 
@@ -105,7 +105,7 @@ export async function inspectDataset(file: File): Promise<InspectResponse> {
       ok: false,
       code: "NETWORK_ERROR",
       error:
-        "Could not reach upload service at http://localhost:8787. Check that the backend is running.",
+        "Could not reach upload service at /api. Check that the backend is running.",
       details: String(err),
     } satisfies ApiError;
   }

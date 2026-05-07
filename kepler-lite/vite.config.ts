@@ -7,8 +7,14 @@ export default defineConfig({
     react(),
     tailwindcss(),
   ],
+  base: "/canvas/",
   server: {
     proxy: {
+      "/canvas-api": {
+        target: "http://localhost:8787",
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/canvas-api/, ""),
+      },
       "/martin": {
         target: "http://localhost:3000",
         changeOrigin: true,

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { Dataset, LayerConfig, ViewState, Bounds } from "./types";
+import type { Dataset, LayerConfig, ViewState } from "./types";
 
 export type ActiveTool = "pointer" | "annotate" | "measure" | "pan" | "upload";
 

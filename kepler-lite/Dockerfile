@@ -1,35 +1,33 @@
 # ── kepler-lite/Dockerfile ───────────────────────────────────────────────────
-# Target: linux/amd64 | Strategy: multi-stage, build with bun, serve with vite preview
+# Target: linux/amd64 | Strategy: multi-stage, build with bun, serve with bunx serve
 
-# ── Stage 1: Install ALL deps and build ──────────────────────────────────────
+# ── Stage 1: Build ────────────────────────────────────────────────────────────
 FROM --platform=linux/amd64 oven/bun:1-slim AS builder
 WORKDIR /app
 
-# Bypass self-signed cert in corporate proxy environments
 ENV NODE_TLS_REJECT_UNAUTHORIZED=0
 
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
 COPY . .
+
+ARG VITE_API_URL=http://geo-platform-upload-service.orb.local
+ENV VITE_API_URL=$VITE_API_URL
+
 RUN bunx vite build
 
-# ── Stage 2: Production image — only what vite preview needs ─────────────────
+# ── Stage 2: Serve ────────────────────────────────────────────────────────────
 FROM --platform=linux/amd64 oven/bun:1-slim AS runner
 WORKDIR /app
 
-# Bypass self-signed cert in corporate proxy environments
 ENV NODE_TLS_REJECT_UNAUTHORIZED=0
 
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production \
-    && rm -rf /root/.bun/install/cache
+# Pre-install serve so it doesn't download at runtime
+RUN bun add serve
 
 COPY --from=builder /app/dist ./dist
-COPY vite.config.ts ./
-
-USER bun
 
 EXPOSE 5173
 
-CMD ["bunx", "vite", "preview", "--host", "0.0.0.0", "--port", "5173"]
+CMD ["bun", "run", "node_modules/.bin/serve", "dist", "-p", "5173", "-s"]

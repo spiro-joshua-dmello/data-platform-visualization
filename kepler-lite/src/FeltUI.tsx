@@ -3,7 +3,7 @@ import { useAppStore, type Annotation, type ActiveTool } from "./store";
 import { UploadPanel } from "./panels/UploadPanel";
 import { createPortal } from "react-dom";
 import { ProjectsPanel } from "./panels/ProjectsPanel";
-const API = "http://localhost:8787";
+const API = "/canvas-api";
 
 
 // ─── Basemap definitions (mirror of MapView for display) ─────────────────────
@@ -364,7 +364,6 @@ function LayerLegend({ layer, ds }: { layer: any; ds: any }) {
           background: hex, border: `1.5px solid ${(layer as any).strokeColor ?? "rgba(0,0,0,0.15)"}`,
           flexShrink: 0,
         }}/>
-        <span style={{ fontSize: 11, color: T.textMuted, fontFamily: T.font }}>{hex.toUpperCase()}</span>
       </div>
     );
   }
@@ -2801,7 +2800,7 @@ const CLASS_SCALES = [
 // ─── Filter Tab ───────────────────────────────────────────────────────────────
 type FilterRule = { col: string; op: string; val: string };
 const OPS = ["=", "≠", ">", "<", "≥", "≤", "contains", "is empty"];
-const FILTER_API = "http://localhost:8787";
+const FILTER_API = "/canvas-api";
 
 
 function MultiSelectDropdown({ vals, valsLoading, selected, onChange }: {
@@ -3112,7 +3111,7 @@ function FilterTab({ layer, updateLayer }: { layer: any; updateLayer: any }) {
 }
 
 // ─── Attribute Table ──────────────────────────────────────────────────────────
-const API_BASE = "http://localhost:8787";
+const API_BASE = "/canvas-api";
 
 function AttributeTable({ layerId, onClose, editMode }: {
   layerId: string;

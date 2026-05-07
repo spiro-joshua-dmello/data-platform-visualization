@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { useAppStore } from "../store";
 import { clamp } from "../utils";
 
-const API = "http://localhost:8787";
+const API = "/canvas-api";
 
 function rgbToHex([r, g, b]: [number, number, number]) {
   const h = (n: number) => n.toString(16).padStart(2, "0");

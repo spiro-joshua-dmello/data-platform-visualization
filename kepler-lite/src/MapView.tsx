@@ -6,11 +6,11 @@ import { useAppStore } from "./store";
 import { MapPinsLayer, MeasureOverlay, useMapToolHandler } from "./MapOverlay";
 import type { FilterRule } from "./store";
 const BASEMAP = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
-const MARTIN_BASE    = "http://localhost:3000";
+const MARTIN_BASE    = "/canvas-api";
 const POINTS_TILES   = `${MARTIN_BASE}/points/{z}/{x}/{y}`;
 const LINES_TILES    = `${MARTIN_BASE}/lines/{z}/{x}/{y}`;
 const POLYGONS_TILES = `${MARTIN_BASE}/polygons/{z}/{x}/{y}`;
-const API = "http://localhost:8787";
+const API = "/canvas-api";
 
 function rgbToCss([r, g, b]: [number, number, number]) {
   return `rgb(${r}, ${g}, ${b})`;

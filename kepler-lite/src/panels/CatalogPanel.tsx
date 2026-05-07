@@ -2,7 +2,7 @@ import React, { useEffect, useState, useCallback } from "react";
 import { useAppStore } from "../store";
 import type { Dataset, LayerConfig, LayerType, RenderType } from "../types";
 
-const API = "http://localhost:8787";
+const API = "/canvas-api";
 
 type DBDataset = {
   id: string;

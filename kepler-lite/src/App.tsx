@@ -5,7 +5,7 @@ import { useAppStore } from "./store";
 import { dbRowToStoreEntries } from "./panels/CatalogPanel";
 import { ProjectsPanel } from "./panels/ProjectsPanel";
 
-const API = "http://localhost:8787";
+const API = "/canvas-api";
 
 const T = { font: "'Inter', -apple-system, system-ui, sans-serif" };
 
