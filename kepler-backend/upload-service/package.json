@@ -12,12 +12,17 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.19.9",
+    "@tmcw/togeojson": "^5.8.0",
+    "@types/adm-zip": "^0.5.5",
     "@types/stream-json": "^1.7.8",
+    "@xmldom/xmldom": "^0.9.10",
+    "adm-zip": "^0.5.16",
     "geojson-vt": "^4.0.2",
     "h3-js": "^4.4.0",
     "hono": "^4.11.10",
     "papaparse": "^5.5.3",
     "postgres": "^3.4.8",
+    "shapefile": "^0.6.6",
     "stream-chain": "^3.4.1",
     "stream-json": "^1.9.1",
     "vt-pbf": "^3.1.3"

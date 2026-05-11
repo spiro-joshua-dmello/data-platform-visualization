@@ -6,6 +6,10 @@ import { cors } from "hono/cors";
 import { createReadStream, existsSync } from "fs";
 import { mkdir, readFile, open } from "fs/promises";
 import { join } from "path";
+import { kml as toGeoJSONKml, gpx as toGeoJSONGpx } from "@tmcw/togeojson";
+import { DOMParser } from "@xmldom/xmldom";
+import AdmZip from "adm-zip";
+import shapefile from "shapefile";
 
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
@@ -523,6 +527,60 @@ async function streamH3CSVIntoDB(
   return { inserted, skipped };
 }
 
+
+// ── Parse KML / GPX / Shapefile → GeoJSON FeatureCollection ─────────────────
+
+async function parseVectorFileToGeoJSON(
+  file: File | { name: string; arrayBuffer: () => Promise<ArrayBuffer> },
+  lower: string,
+  fileBytes?: Uint8Array
+): Promise<{ type: "FeatureCollection"; features: any[] }> {
+  if (lower.endsWith(".kml") || lower.endsWith(".gpx")) {
+    const text = new TextDecoder().decode(
+      fileBytes ?? new Uint8Array(await file.arrayBuffer())
+    );
+    const doc = new DOMParser().parseFromString(text, "text/xml");
+    const fc = lower.endsWith(".kml") ? toGeoJSONKml(doc) : toGeoJSONGpx(doc);
+    return fc as any;
+  }
+
+  if (lower.endsWith(".shp")) {
+    // bare .shp — no DBF attributes
+    const buf = fileBytes ?? new Uint8Array(await file.arrayBuffer());
+    const source = await shapefile.open(buf.buffer);
+    const features: any[] = [];
+    let result = await source.read();
+    while (!result.done) {
+      if (result.value) features.push(result.value);
+      result = await source.read();
+    }
+    return { type: "FeatureCollection", features };
+  }
+
+  if (lower.endsWith(".zip")) {
+    // Expect a shapefile ZIP: at least a .shp inside
+    const buf = Buffer.from(fileBytes ?? new Uint8Array(await file.arrayBuffer()));
+    const zip = new AdmZip(buf);
+    const entries = zip.getEntries();
+    const shpEntry = entries.find((e) => e.entryName.toLowerCase().endsWith(".shp"));
+    if (!shpEntry) throw new Error("ZIP does not contain a .shp file");
+    const dbfEntry = entries.find((e) => e.entryName.toLowerCase().endsWith(".dbf"));
+    const shpBuf = shpEntry.getData().buffer;
+    const dbfBuf = dbfEntry ? dbfEntry.getData().buffer : undefined;
+    const source = await shapefile.open(shpBuf, dbfBuf);
+    const features: any[] = [];
+    let result = await source.read();
+    while (!result.done) {
+      if (result.value) features.push(result.value);
+      result = await source.read();
+    }
+    return { type: "FeatureCollection", features };
+  }
+
+  throw new Error("Unsupported file type for vector parsing");
+}
+
+
 // ── Inspect route ─────────────────────────────────────────────────────────────
 
 app.post("/datasets/inspect", async (c) => {
@@ -639,8 +697,53 @@ app.post("/datasets/inspect", async (c) => {
     }
   }
 
+  // ── KML / GPX / SHP / ZIP (shapefile) ────────────────────────────────────
+  if (
+    lower.endsWith(".kml") ||
+    lower.endsWith(".gpx") ||
+    lower.endsWith(".shp") ||
+    lower.endsWith(".zip")
+  ) {
+    try {
+      const fileBytes = new Uint8Array(await file.arrayBuffer());
+      const fc = await parseVectorFileToGeoJSON(file, lower, fileBytes);
+      const geomTypes = new Set<string>();
+      for (const f of fc.features.slice(0, 500)) {
+        const g = f?.geometry;
+        if (g?.type) geomTypes.add(g.type);
+      }
+      if (geomTypes.size === 0) {
+        return c.json(
+          badRequest("EMPTY_FILE", "No geometry features found in file."),
+          400
+        );
+      }
+      const geometryTypes = [...geomTypes];
+      const suggestedLayerType = inferSuggestedLayerTypeFromGeomTypes(geometryTypes);
+      const renderType = inferDatasetRenderType(geometryTypes);
+      return c.json({
+        ok: true,
+        fileType: "geojson",
+        detected: lower.endsWith(".kml") ? "KML" : lower.endsWith(".gpx") ? "GPX" : "Shapefile",
+        featureCount: fc.features.length,
+        topLevelType: "FeatureCollection",
+        geometryTypes,
+        suggestedLayerType,
+        renderType,
+      });
+    } catch (e: any) {
+      return c.json(
+        badRequest("PARSE_ERROR", `Could not parse file: ${e?.message ?? String(e)}`),
+        400
+      );
+    }
+  }
+
   return c.json(
-    badRequest("UNSUPPORTED_FILE", "Only .csv, .geojson, and .json files are supported."),
+    badRequest(
+      "UNSUPPORTED_FILE",
+      "Supported formats: CSV, GeoJSON, JSON, KML, GPX, Shapefile (.shp or .zip)."
+    ),
     400
   );
 });
@@ -929,7 +1032,85 @@ app.post("/datasets/upload", async (c) => {
     });
   }
 
-  return c.json(badRequest("UNSUPPORTED_FILE", "Unsupported file type"), 400);
+  // ── KML / GPX / SHP / ZIP ─────────────────────────────────────────────────
+  if (
+    lower.endsWith(".kml") ||
+    lower.endsWith(".gpx") ||
+    lower.endsWith(".shp") ||
+    lower.endsWith(".zip")
+  ) {
+    try {
+      const fileBytes = new Uint8Array(await file.arrayBuffer());
+      const fc = await parseVectorFileToGeoJSON(file, lower, fileBytes);
+      if (!fc.features.length) {
+        return c.json(badRequest("EMPTY_FILE", "No features found in file."), 400);
+      }
+      if (fc.features.length > MAX_FEATURES) {
+        return c.json(badRequest("TOO_MANY_FEATURES", "Too many features"), 413);
+      }
+
+      const geomTypes = new Set<string>();
+      let inserted = 0;
+
+      await sql.begin(async (tx) => {
+        for (const f of fc.features) {
+          const geom = f?.geometry;
+          if (!geom?.type) continue;
+          const table = getTargetTable(geom.type);
+          if (!table) continue;
+          geomTypes.add(geom.type);
+          const props = { ...(f.properties ?? {}), dataset_id: datasetId };
+          await tx.unsafe(
+            `INSERT INTO ${table} (dataset_id, project_id, geom, props)
+             VALUES (
+               $1, $2,
+               ST_SetSRID(
+                 CASE
+                   WHEN $5 IN ('Polygon', 'MultiPolygon') THEN ST_Multi(ST_GeomFromGeoJSON($3))
+                   ELSE ST_GeomFromGeoJSON($3)
+                 END,
+                 4326
+               ),
+               to_json($4::text)::jsonb
+             )`,
+            [datasetId, projectId, JSON.stringify(geom), sql.json(props), geom.type]
+          );
+          inserted++;
+        }
+      });
+
+      if (inserted === 0) {
+        return c.json(badRequest("NO_VALID_FEATURES", "No valid features could be inserted."), 400);
+      }
+
+      const geometryTypes = [...geomTypes];
+      const bounds = await getDatasetBounds(datasetId);
+      const suggestedLayerType = inferSuggestedLayerTypeFromGeomTypes(geometryTypes);
+      const renderType = inferDatasetRenderType(geometryTypes);
+      await registerDataset(datasetId, file.name, renderType, projectId);
+
+      return c.json({
+        ok: true,
+        datasetId,
+        inserted,
+        bounds,
+        geometryTypes,
+        suggestedLayerType,
+        renderType,
+        tiles: {
+          points:   `${MARTIN_BASE}/points/{z}/{x}/{y}`,
+          lines:    `${MARTIN_BASE}/lines/{z}/{x}/{y}`,
+          polygons: `${MARTIN_BASE}/polygons/{z}/{x}/{y}`,
+        },
+        processingMs: Date.now() - startedAt,
+      });
+    } catch (e: any) {
+      return c.json(
+        badRequest("PARSE_ERROR", `Could not parse file: ${e?.message ?? String(e)}`),
+        400
+      );
+    }
+  }
 });
 
 // ── Chunked upload: init ──────────────────────────────────────────────────────
@@ -1113,6 +1294,74 @@ app.post("/datasets/upload/finalize", async (c) => {
         renderType: "point",
         tiles: {
           points: `${MARTIN_BASE}/points/{z}/{x}/{y}`,
+        },
+        processingMs: Date.now() - startedAt,
+      });
+    }
+
+    // ── KML / GPX / SHP / ZIP ───────────────────────────────────────────────
+    if (
+      lower.endsWith(".kml") ||
+      lower.endsWith(".gpx") ||
+      lower.endsWith(".shp") ||
+      lower.endsWith(".zip")
+    ) {
+      const fileBytes = new Uint8Array(await Bun.file(assembledPath).arrayBuffer());
+      const mockFile = { name: fileName, arrayBuffer: async () => fileBytes.buffer };
+      const fc = await parseVectorFileToGeoJSON(mockFile, lower, fileBytes);
+
+      if (!fc.features.length) {
+        return c.json(badRequest("EMPTY_FILE", "No features found in file."), 400);
+      }
+
+      const geomTypes = new Set<string>();
+      let inserted = 0;
+
+      await sql.begin(async (tx) => {
+        for (const f of fc.features) {
+          const geom = f?.geometry;
+          if (!geom?.type) continue;
+          const table = getTargetTable(geom.type);
+          if (!table) continue;
+          geomTypes.add(geom.type);
+          const props = { ...(f.properties ?? {}), dataset_id: datasetId };
+          await tx.unsafe(
+            `INSERT INTO ${table} (dataset_id, project_id, geom, props)
+             VALUES (
+               $1, $2,
+               ST_SetSRID(
+                 CASE
+                   WHEN $5 IN ('Polygon', 'MultiPolygon') THEN ST_Multi(ST_GeomFromGeoJSON($3))
+                   ELSE ST_GeomFromGeoJSON($3)
+                 END,
+                 4326
+               ),
+               to_json($4::text)::jsonb
+             )`,
+            [datasetId, projectId, JSON.stringify(geom), sql.json(props), geom.type]
+          );
+          inserted++;
+        }
+      });
+
+      const geometryTypes = [...geomTypes];
+      const bounds = await getDatasetBounds(datasetId);
+      const suggestedLayerType = inferSuggestedLayerTypeFromGeomTypes(geometryTypes);
+      const renderType = inferDatasetRenderType(geometryTypes);
+      await registerDataset(datasetId, fileName, renderType, projectId);
+
+      return c.json({
+        ok: true,
+        datasetId,
+        inserted,
+        bounds,
+        geometryTypes,
+        suggestedLayerType,
+        renderType,
+        tiles: {
+          points:   `${MARTIN_BASE}/points/{z}/{x}/{y}`,
+          lines:    `${MARTIN_BASE}/lines/{z}/{x}/{y}`,
+          polygons: `${MARTIN_BASE}/polygons/{z}/{x}/{y}`,
         },
         processingMs: Date.now() - startedAt,
       });

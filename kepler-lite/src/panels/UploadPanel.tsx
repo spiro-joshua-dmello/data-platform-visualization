@@ -36,6 +36,7 @@ export function UploadPanel() {
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
+  const [detectedLabel, setDetectedLabel] = useState("");
   const canUpload = useMemo(() => {
     if (!file || uploading || inspecting) return false;
     if (fileType === "csv") return hasH3 ? Boolean(selectedH3) : hasWkt ? true : Boolean(selectedLat && selectedLng);
@@ -45,6 +46,7 @@ export function UploadPanel() {
   async function handlePickFile(nextFile: File) {
     setError("");
     setInfo("");
+    setDetectedLabel("");
     setProgress(0);
     setFile(nextFile);
     setColumns([]);
@@ -81,6 +83,7 @@ export function UploadPanel() {
           setHasWkt(!!result.hasWktColumn);
           setSuggestedLayerType(result.hasWktColumn ? "line" : "circle");
           setRenderType(result.hasWktColumn ? "line" : "point");
+          setDetectedLabel("CSV");
           setInfo(`CSV detected with ${result.columns.length} column(s).`);
         }
       } else {
@@ -89,10 +92,12 @@ export function UploadPanel() {
         const nextLayerType = result.suggestedLayerType ?? fallbackLayerType(nextRenderType);
         setSuggestedLayerType(nextLayerType);
         setRenderType(nextRenderType);
+        const detected = (result as any).detected ?? "GeoJSON";
+        setDetectedLabel(detected);
         setInfo(
           result.featureCount === -1
-            ? `Large GeoJSON detected. Render as ${nextLayerType}.`
-            : `GeoJSON detected with ${result.featureCount} feature(s). Render as ${nextLayerType}.`
+            ? `${detected} detected. Render as ${nextLayerType}.`
+            : `${detected} detected with ${result.featureCount} feature(s). Render as ${nextLayerType}.`
         );
       }
     } catch (err) {
@@ -209,12 +214,12 @@ export function UploadPanel() {
       </div>
 
       <div style={{ fontSize: 12, color: "var(--muted)" }}>
-        Supported: CSV, GeoJSON, JSON. Max file size: {MAX_MB} MB.
+        Supported: CSV, GeoJSON, JSON, KML, GPX, Shapefile (.shp or .zip). Max file size: {MAX_MB} MB.
       </div>
 
       <input
         type="file"
-        accept=".csv,.geojson,.json"
+        accept=".csv,.geojson,.json,.kml,.gpx,.shp,.zip"
         onChange={(e) => {
           const nextFile = e.target.files?.[0];
           if (nextFile) void handlePickFile(nextFile);
@@ -227,7 +232,7 @@ export function UploadPanel() {
         <div style={{ fontSize: 12, color: "var(--muted)", display: "grid", gap: 3 }}>
           <div><span style={{ color: "var(--text)", fontWeight: 600 }}>File:</span> {file.name}</div>
           <div><span style={{ color: "var(--text)", fontWeight: 600 }}>Size:</span> {(file.size / (1024 * 1024)).toFixed(2)} MB</div>
-          {fileType && <div><span style={{ color: "var(--text)", fontWeight: 600 }}>Type:</span> {fileType}</div>}
+          {fileType && <div><span style={{ color: "var(--text)", fontWeight: 600 }}>Type:</span> {detectedLabel || fileType}</div>}
           <div><span style={{ color: "var(--text)", fontWeight: 600 }}>Render as:</span> {suggestedLayerType}</div>
           {renderType && <div><span style={{ color: "var(--text)", fontWeight: 600 }}>Geometry kind:</span> {renderType}</div>}
         </div>

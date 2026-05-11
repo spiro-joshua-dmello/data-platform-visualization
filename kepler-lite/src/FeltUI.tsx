@@ -16,6 +16,109 @@ const BASEMAP_OPTIONS: { id: string; label: string; preview: string }[] = [
   { id: "osm",            label: "OpenStreetMap",  preview: "#b5d0d0" },
 ];
 
+// ── GeoJSON → KML ─────────────────────────────────────────────────────────────
+function geojsonToKML(fc: { type: string; features: any[] }): string {
+  const placemarks = fc.features.map((f, i) => {
+    const props = f.properties ?? {};
+    const name = props.name ?? props.Name ?? props.title ?? `Feature ${i + 1}`;
+    const geomXml = geomToKMLGeometry(f.geometry);
+    if (!geomXml) return "";
+    const extendedData = Object.entries(props)
+      .map(([k, v]) => `      <SimpleData name="${escXml(k)}">${escXml(String(v ?? ""))}</SimpleData>`)
+      .join("\n");
+    return `  <Placemark>\n    <name>${escXml(String(name))}</name>\n    <ExtendedData>\n      <SchemaData schemaUrl="#schema">\n${extendedData}\n      </SchemaData>\n    </ExtendedData>\n    ${geomXml}\n  </Placemark>`;
+  }).filter(Boolean).join("\n");
+  const fields = fc.features.length > 0
+    ? Object.keys(fc.features[0].properties ?? {})
+        .map(k => `  <SimpleField name="${escXml(k)}" type="xsd:string"/>`)
+        .join("\n")
+    : "";
+  const schema = `<Schema name="layer" id="schema">\n${fields}\n</Schema>`;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2">\n<Document>\n${schema}\n${placemarks}\n</Document>\n</kml>`;
+}
+
+function escXml(s: string) {
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+
+function coordsToKML(coords: any[]): string {
+  // handle both [lng,lat] points and nested arrays (PostGIS double-wraps some geometries)
+  const pts: number[][] = Array.isArray(coords[0][0]) ? coords.flat(1) : coords;
+  return pts.map(([lng, lat, alt]: number[]) => `${lng},${lat}${alt != null ? `,${alt}` : ""}`).join(" ");
+}
+
+function geomToKMLGeometry(geom: any): string {
+  if (!geom) return "";
+  switch (geom.type) {
+    case "Point":
+      return `<Point><coordinates>${geom.coordinates[0]},${geom.coordinates[1]}</coordinates></Point>`;
+    case "MultiPoint":
+      return geom.coordinates.map((c: number[]) => `<Point><coordinates>${c[0]},${c[1]}</coordinates></Point>`).join("\n    ");
+    case "LineString":
+      return `<LineString><coordinates>${coordsToKML(geom.coordinates)}</coordinates></LineString>`;
+    case "MultiLineString":
+      return geom.coordinates.map((ring: number[][]) =>
+        `<LineString><coordinates>${coordsToKML(ring)}</coordinates></LineString>`
+      ).join("\n    ");
+    case "Polygon":
+      return `<Polygon><outerBoundaryIs><LinearRing><coordinates>${coordsToKML(geom.coordinates[0])}</coordinates></LinearRing></outerBoundaryIs>${
+        geom.coordinates.slice(1).map((r: number[][]) =>
+          `<innerBoundaryIs><LinearRing><coordinates>${coordsToKML(r)}</coordinates></LinearRing></innerBoundaryIs>`
+        ).join("")
+      }</Polygon>`;
+    case "MultiPolygon":
+      return `<MultiGeometry>${geom.coordinates.map((poly: number[][][]) =>
+        `<Polygon><outerBoundaryIs><LinearRing><coordinates>${coordsToKML(poly[0])}</coordinates></LinearRing></outerBoundaryIs>${
+          poly.slice(1).map((r: number[][]) =>
+            `<innerBoundaryIs><LinearRing><coordinates>${coordsToKML(r)}</coordinates></LinearRing></innerBoundaryIs>`
+          ).join("")
+        }</Polygon>`
+      ).join("")}</MultiGeometry>`;
+    default:
+      return "";
+  }
+}
+
+// ── GeoJSON → GPX ─────────────────────────────────────────────────────────────
+function geojsonToGPX(fc: { type: string; features: any[] }): string {
+  const waypoints: string[] = [];
+  const tracks: string[] = [];
+  const routes: string[] = [];
+
+  for (const f of fc.features) {
+    const props = f.properties ?? {};
+    const name = escXml(String(props.name ?? props.Name ?? props.title ?? ""));
+    const desc = escXml(String(props.desc ?? props.description ?? ""));
+    const geom = f.geometry;
+    if (!geom) continue;
+
+    if (geom.type === "Point") {
+      const [lng, lat, ele] = geom.coordinates;
+      waypoints.push(`  <wpt lat="${lat}" lon="${lng}">${ele != null ? `<ele>${ele}</ele>` : ""}<name>${name}</name></wpt>`);
+    } else if (geom.type === "MultiPoint") {
+      for (const [lng, lat, ele] of geom.coordinates) {
+        waypoints.push(`  <wpt lat="${lat}" lon="${lng}">${ele != null ? `<ele>${ele}</ele>` : ""}</wpt>`);
+      }
+    } else if (geom.type === "LineString") {
+      const pts = geom.coordinates.map(([lng, lat, ele]: number[]) =>
+        `      <trkpt lat="${lat}" lon="${lng}">${ele != null ? `<ele>${ele}</ele>` : ""}</trkpt>`
+      ).join("\n");
+      tracks.push(`  <trk><name>${name}</name><desc>${desc}</desc><trkseg>\n${pts}\n    </trkseg></trk>`);
+    } else if (geom.type === "MultiLineString") {
+      const segs = geom.coordinates.map((ring: number[][]) => {
+        const pts = ring.map(([lng, lat, ele]) =>
+          `      <trkpt lat="${lat}" lon="${lng}">${ele != null ? `<ele>${ele}</ele>` : ""}</trkpt>`
+        ).join("\n");
+        return `    <trkseg>\n${pts}\n    </trkseg>`;
+      }).join("\n");
+      tracks.push(`  <trk><name>${name}</name>${segs}</trk>`);
+    }
+    // Polygons are not representable in GPX — skip
+  }
+
+  const body = [...waypoints, ...tracks, ...routes].join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Kepler" xmlns="http://www.topografix.com/GPX/1/1">\n${body}\n</gpx>`;
+}
 
 // ─── Basemap Picker ───────────────────────────────────────────────────────────
 function BasemapPicker({ forceOpen, onOpen, onClose }: {
@@ -420,21 +523,46 @@ function LayerContextMenu({
     };
   }, [onClose]);
 
-  async function handleExport() {
-    if (!ds) return;
+  async function fetchFeatureCollection() {
+    if (!ds) throw new Error("No dataset");
     const table = ds.renderType === "point" ? "points" : ds.renderType === "line" ? "lines" : "polygons";
-    try {
-      const res = await fetch(`${API}/datasets/${ds.datasetId}/features?table=${table}`);
-      const fc = await res.json();
-      const blob = new Blob([JSON.stringify(fc, null, 2)], { type: "application/geo+json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url; a.download = `${ds.name.replace(/\.[^.]+$/, "")}.geojson`; a.click();
-      URL.revokeObjectURL(url);
-    } catch (e) { console.error("Export failed:", e); }
-    onClose();
+    const res = await fetch(`${API}/datasets/${ds.datasetId}/features?table=${table}`);
+    return res.json() as Promise<{ type: string; features: any[] }>;
   }
 
+  function triggerDownload(blob: Blob, filename: string) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = filename; a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleExportGeoJSON() {
+    onClose();
+    try {
+      const fc = await fetchFeatureCollection();
+      const blob = new Blob([JSON.stringify(fc, null, 2)], { type: "application/geo+json" });
+      triggerDownload(blob, `${ds!.name.replace(/\.[^.]+$/, "")}.geojson`);
+    } catch (e) { console.error("GeoJSON export failed:", e); }
+  }
+  async function handleExportKML() {
+    onClose();
+    try {
+      const fc = await fetchFeatureCollection();
+      const kml = geojsonToKML(fc);
+      const blob = new Blob([kml], { type: "application/vnd.google-earth.kml+xml" });
+      triggerDownload(blob, `${ds!.name.replace(/\.[^.]+$/, "")}.kml`);
+    } catch (e) { console.error("KML export failed:", e); }
+  }
+  async function handleExportGPX() {
+    onClose();
+    try {
+      const fc = await fetchFeatureCollection();
+      const gpx = geojsonToGPX(fc);
+      const blob = new Blob([gpx], { type: "application/gpx+xml" });
+      triggerDownload(blob, `${ds!.name.replace(/\.[^.]+$/, "")}.gpx`);
+    } catch (e) { console.error("GPX export failed:", e); }
+  }
   type MenuItem = { label: string; icon: React.ReactNode; onClick: () => void; danger?: boolean };
 
   const items: MenuItem[] = [
@@ -453,11 +581,23 @@ function LayerContextMenu({
       icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="3" width="13" height="10" rx="1.5" stroke="currentColor" strokeWidth="1.5"/><path d="M1.5 7h13M5.5 7v6" stroke="currentColor" strokeWidth="1.5"/></svg>,
       onClick: () => { onAttrTable(); onClose(); },
     },
-    ...(!editMode ? [{
-      label: "Export as GeoJSON",
-      icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/><path d="M3 11v2h10v-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>,
-      onClick: handleExport,
-    }] : []),
+    ...(!editMode ? [
+      {
+        label: "Export as GeoJSON",
+        icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/><path d="M3 11v2h10v-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>,
+        onClick: handleExportGeoJSON,
+      },
+      {
+        label: "Export as KML",
+        icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/><path d="M3 11v2h10v-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>,
+        onClick: handleExportKML,
+      },
+      {
+        label: "Export as GPX",
+        icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/><path d="M3 11v2h10v-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>,
+        onClick: handleExportGPX,
+      },
+    ] : []),
     {
       label: "Delete layer",
       icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2 4h12M5 4V2.5A.5.5 0 0 1 5.5 2h5a.5.5 0 0 1 .5.5V4M6 7v5M10 7v5M3 4l1 9.5A.5.5 0 0 0 4.5 14h7a.5.5 0 0 0 .5-.5L13 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>,
