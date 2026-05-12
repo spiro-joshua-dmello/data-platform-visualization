@@ -21,13 +21,31 @@ function geojsonToKML(fc: { type: string; features: any[] }): string {
   const placemarks = fc.features.map((f, i) => {
     const props = f.properties ?? {};
     const name = props.name ?? props.Name ?? props.title ?? `Feature ${i + 1}`;
-    const geomXml = geomToKMLGeometry(f.geometry);
-    if (!geomXml) return "";
+
+    // Flatten GeometryCollection into its sub-geometries; skip null geometry features
+    const geoms: any[] = [];
+    const geom = f.geometry;
+    if (!geom) return ""; // truly no geometry — drop it (shouldn't happen in practice)
+    if (geom.type === "GeometryCollection") {
+      geoms.push(...(geom.geometries ?? []));
+    } else {
+      geoms.push(geom);
+    }
+
+    const geomXmls = geoms.map(geomToKMLGeometry).filter(Boolean);
+    if (!geomXmls.length) return "";
+
+    // Wrap multiple geometries in <MultiGeometry>
+    const geomXml = geomXmls.length === 1
+      ? geomXmls[0]
+      : `<MultiGeometry>${geomXmls.join("")}</MultiGeometry>`;
+
     const extendedData = Object.entries(props)
       .map(([k, v]) => `      <SimpleData name="${escXml(k)}">${escXml(String(v ?? ""))}</SimpleData>`)
       .join("\n");
     return `  <Placemark>\n    <name>${escXml(String(name))}</name>\n    <ExtendedData>\n      <SchemaData schemaUrl="#schema">\n${extendedData}\n      </SchemaData>\n    </ExtendedData>\n    ${geomXml}\n  </Placemark>`;
   }).filter(Boolean).join("\n");
+
   const fields = fc.features.length > 0
     ? Object.keys(fc.features[0].properties ?? {})
         .map(k => `  <SimpleField name="${escXml(k)}" type="xsd:string"/>`)
@@ -42,9 +60,15 @@ function escXml(s: string) {
 }
 
 function coordsToKML(coords: any[]): string {
-  // handle both [lng,lat] points and nested arrays (PostGIS double-wraps some geometries)
-  const pts: number[][] = Array.isArray(coords[0][0]) ? coords.flat(1) : coords;
-  return pts.map(([lng, lat, alt]: number[]) => `${lng},${lat}${alt != null ? `,${alt}` : ""}`).join(" ");
+  if (!coords?.length) return "";
+  // Unwrap one extra nesting level if PostGIS double-wraps (e.g. [[[lng,lat],...]])
+  const pts: number[][] = (coords.length === 1 && Array.isArray(coords[0]) && Array.isArray(coords[0][0]))
+    ? coords[0]
+    : coords;
+  return pts
+    .filter((p) => Array.isArray(p) && p.length >= 2 && p.every(Number.isFinite))
+    .map(([lng, lat, alt]: number[]) => `${lng},${lat}${alt != null ? `,${alt}` : ""}`)
+    .join(" ");
 }
 
 function geomToKMLGeometry(geom: any): string {
@@ -74,6 +98,12 @@ function geomToKMLGeometry(geom: any): string {
           ).join("")
         }</Polygon>`
       ).join("")}</MultiGeometry>`;
+    case "GeometryCollection":
+      // Recursively render each sub-geometry and wrap in <MultiGeometry>
+      return `<MultiGeometry>${(geom.geometries ?? [])
+        .map((g: any) => geomToKMLGeometry(g))
+        .filter(Boolean)
+        .join("")}</MultiGeometry>`;
     default:
       return "";
   }
@@ -533,7 +563,12 @@ function LayerContextMenu({
   function triggerDownload(blob: Blob, filename: string) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = filename; a.click();
+    a.href = url;
+    a.download = filename;      // browser must use this exact filename
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
     URL.revokeObjectURL(url);
   }
 
@@ -545,6 +580,7 @@ function LayerContextMenu({
       triggerDownload(blob, `${ds!.name.replace(/\.[^.]+$/, "")}.geojson`);
     } catch (e) { console.error("GeoJSON export failed:", e); }
   }
+
   async function handleExportKML() {
     onClose();
     try {
@@ -554,14 +590,28 @@ function LayerContextMenu({
       triggerDownload(blob, `${ds!.name.replace(/\.[^.]+$/, "")}.kml`);
     } catch (e) { console.error("KML export failed:", e); }
   }
+
   async function handleExportGPX() {
     onClose();
+    if (ds?.renderType !== "point" && ds?.renderType !== "line") return;
     try {
       const fc = await fetchFeatureCollection();
       const gpx = geojsonToGPX(fc);
       const blob = new Blob([gpx], { type: "application/gpx+xml" });
       triggerDownload(blob, `${ds!.name.replace(/\.[^.]+$/, "")}.gpx`);
     } catch (e) { console.error("GPX export failed:", e); }
+  }
+
+  async function handleExportShapefile() {
+    onClose();
+    try {
+      const table = ds!.renderType === "point" ? "points" : ds!.renderType === "line" ? "lines" : "polygons";
+      const res = await fetch(`${API}/datasets/${ds!.datasetId}/export/shapefile?table=${table}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const zipBlob = new Blob([blob], { type: "application/zip" });
+      triggerDownload(zipBlob, `${ds!.name.replace(/\.[^.]+$/, "")}.zip`);
+    } catch (e) { console.error("Shapefile export failed:", e); }
   }
   type MenuItem = { label: string; icon: React.ReactNode; onClick: () => void; danger?: boolean };
 
@@ -593,10 +643,16 @@ function LayerContextMenu({
         onClick: handleExportKML,
       },
       {
+        label: "Export as Shapefile",
+        icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/><path d="M3 11v2h10v-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>,
+        onClick: handleExportShapefile,
+      },
+      ...(ds?.renderType === "point" || ds?.renderType === "line" ? [
+      {
         label: "Export as GPX",
         icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/><path d="M3 11v2h10v-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>,
         onClick: handleExportGPX,
-      },
+      },] : []),
     ] : []),
     {
       label: "Delete layer",

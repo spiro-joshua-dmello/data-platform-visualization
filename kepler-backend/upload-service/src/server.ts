@@ -10,7 +10,7 @@ import { kml as toGeoJSONKml, gpx as toGeoJSONGpx } from "@tmcw/togeojson";
 import { DOMParser } from "@xmldom/xmldom";
 import AdmZip from "adm-zip";
 import shapefile from "shapefile";
-
+import { writeShapefile } from "write-shapefile";
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
 const { pick } = require("stream-json/filters/Pick");
@@ -1056,28 +1056,50 @@ app.post("/datasets/upload", async (c) => {
         for (const f of fc.features) {
           const geom = f?.geometry;
           if (!geom?.type) continue;
-          const table = getTargetTable(geom.type);
+
+          // Collapse GeometryCollection → MultiPolygon (homogeneous collections from KML export)
+          let resolvedGeom = geom;
+          if (geom.type === "GeometryCollection") {
+            const subGeoms = (geom.geometries ?? []).filter((g: any) => g?.type);
+            if (subGeoms.length === 0) continue;
+            // If all sub-geometries are polygonal, merge into a MultiPolygon
+            const allPolygonal = subGeoms.every((g: any) =>
+              g.type === "Polygon" || g.type === "MultiPolygon"
+            );
+            if (allPolygonal) {
+              const rings = subGeoms.flatMap((g: any) =>
+                g.type === "MultiPolygon" ? g.coordinates : [g.coordinates]
+              );
+              resolvedGeom = { type: "MultiPolygon", coordinates: rings };
+            } else {
+              // Mixed types — just use the first recognizable geometry
+              resolvedGeom = subGeoms.find((g: any) => getTargetTable(g.type)) ?? subGeoms[0];
+            }
+          }
+
+          const table = getTargetTable(resolvedGeom.type);
           if (!table) continue;
-          geomTypes.add(geom.type);
+          geomTypes.add(resolvedGeom.type);
           const props = { ...(f.properties ?? {}), dataset_id: datasetId };
           await tx.unsafe(
             `INSERT INTO ${table} (dataset_id, project_id, geom, props)
-             VALUES (
-               $1, $2,
-               ST_SetSRID(
-                 CASE
-                   WHEN $5 IN ('Polygon', 'MultiPolygon') THEN ST_Multi(ST_GeomFromGeoJSON($3))
-                   ELSE ST_GeomFromGeoJSON($3)
-                 END,
-                 4326
-               ),
-               to_json($4::text)::jsonb
-             )`,
-            [datasetId, projectId, JSON.stringify(geom), sql.json(props), geom.type]
+            VALUES (
+              $1, $2,
+              ST_SetSRID(
+                CASE
+                  WHEN $5 IN ('Polygon', 'MultiPolygon') THEN ST_Multi(ST_GeomFromGeoJSON($3))
+                  ELSE ST_GeomFromGeoJSON($3)
+                END,
+                4326
+              ),
+              to_json($4::text)::jsonb
+            )`,
+            [datasetId, projectId, JSON.stringify(resolvedGeom), sql.json(props), resolvedGeom.type]
           );
           inserted++;
         }
       });
+
 
       if (inserted === 0) {
         return c.json(badRequest("NO_VALID_FEATURES", "No valid features could be inserted."), 400);
@@ -1550,7 +1572,257 @@ app.get("/datasets/:datasetId/rows", async (c) => {
   return c.json({ ok: true, features });
 });
 
+// ── Shapefile binary writer ───────────────────────────────────────────────────
 
+// Shape types
+const SHP_NULL = 0, SHP_POINT = 1, SHP_POLYLINE = 3, SHP_POLYGON = 5,
+      SHP_MULTIPOINT = 8, SHP_POINTZ = 11;
+
+function geomToShpType(type: string): number {
+  if (type === "Point" || type === "MultiPoint") return SHP_POINT;
+  if (type === "LineString" || type === "MultiLineString") return SHP_POLYLINE;
+  if (type === "Polygon" || type === "MultiPolygon") return SHP_POLYGON;
+  return SHP_NULL;
+}
+
+function getRings(geom: any): number[][][] {
+  if (geom.type === "Polygon") return geom.coordinates;
+  if (geom.type === "MultiPolygon") return geom.coordinates.flat(1);
+  return [];
+}
+
+function getParts(geom: any): number[][][] {
+  if (geom.type === "LineString") return [geom.coordinates];
+  if (geom.type === "MultiLineString") return geom.coordinates;
+  if (geom.type === "Polygon") return geom.coordinates;
+  if (geom.type === "MultiPolygon") return geom.coordinates.flat(1);
+  return [];
+}
+
+function getPoints(geom: any): number[][] {
+  if (geom.type === "Point") return [geom.coordinates];
+  if (geom.type === "MultiPoint") return geom.coordinates;
+  return [];
+}
+
+function bbox(rings: number[][][]): [number, number, number, number] {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const ring of rings)
+    for (const [x, y] of ring) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+  return [minX, minY, maxX, maxY];
+}
+
+function writeShpRecord(geom: any, shpType: number): Buffer {
+  if (!geom || shpType === SHP_NULL) {
+    const b = Buffer.alloc(4); b.writeInt32LE(SHP_NULL, 0); return b;
+  }
+
+  if (shpType === SHP_POINT) {
+    const pts = getPoints(geom);
+    if (!pts.length) { const b = Buffer.alloc(4); b.writeInt32LE(SHP_NULL, 0); return b; }
+    const [x, y] = pts[0];
+    const b = Buffer.alloc(4 + 16);
+    b.writeInt32LE(SHP_POINT, 0);
+    b.writeDoubleLe(x, 4); b.writeDoubleLe(y, 12);
+    return b;
+  }
+
+  if (shpType === SHP_POLYLINE || shpType === SHP_POLYGON) {
+    const parts = shpType === SHP_POLYGON ? getRings(geom) : getParts(geom);
+    const [minX, minY, maxX, maxY] = bbox(parts);
+    const numParts = parts.length;
+    const numPoints = parts.reduce((s, r) => s + r.length, 0);
+    const size = 4 + 32 + 4 + 4 + numParts * 4 + numPoints * 16;
+    const b = Buffer.alloc(size);
+    let off = 0;
+    b.writeInt32LE(shpType, off); off += 4;
+    b.writeDoubleLe(minX, off); off += 8;
+    b.writeDoubleLe(minY, off); off += 8;
+    b.writeDoubleLe(maxX, off); off += 8;
+    b.writeDoubleLe(maxY, off); off += 8;
+    b.writeInt32LE(numParts, off); off += 4;
+    b.writeInt32LE(numPoints, off); off += 4;
+    let ptIdx = 0;
+    for (const ring of parts) { b.writeInt32LE(ptIdx, off); off += 4; ptIdx += ring.length; }
+    for (const ring of parts)
+      for (const [x, y] of ring) {
+        b.writeDoubleLe(x, off); off += 8;
+        b.writeDoubleLe(y, off); off += 8;
+      }
+    return b;
+  }
+
+  const b = Buffer.alloc(4); b.writeInt32LE(SHP_NULL, 0); return b;
+}
+
+// Patch Buffer to have writeDoubleLe (it already exists as writeDoubleLE)
+Buffer.prototype.writeDoubleLe = function(val: number, off: number) {
+  return this.writeDoubleLE(val, off);
+};
+
+function buildShpShx(features: any[], shpType: number): { shp: Buffer; shx: Buffer } {
+  const records: Buffer[] = [];
+  const shxEntries: { offset: number; length: number }[] = [];
+  let contentOffset = 50; // in 16-bit words, after 100-byte header
+
+  for (let i = 0; i < features.length; i++) {
+    const content = writeShpRecord(features[i].geometry, shpType);
+    // Record header: record number (1-based) + content length in 16-bit words
+    const recHdr = Buffer.alloc(8);
+    recHdr.writeInt32BE(i + 1, 0);
+    recHdr.writeInt32BE(content.length / 2, 4);
+    const rec = Buffer.concat([recHdr, content]);
+    records.push(rec);
+    shxEntries.push({ offset: contentOffset, length: content.length / 2 });
+    contentOffset += rec.length / 2;
+  }
+
+  const body = Buffer.concat(records);
+  const fileLength = 50 + body.length / 2; // in 16-bit words
+
+  // Compute overall bbox
+  const allGeoms = features.map(f => f.geometry).filter(Boolean);
+  let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const g of allGeoms) {
+    const parts = shpType === SHP_POLYGON ? getRings(g)
+      : shpType === SHP_POLYLINE ? getParts(g)
+      : getPoints(g).map(p => [p]);
+    if (!parts.length) continue;
+    const [bx0, by0, bx1, by1] = bbox(parts);
+    if (bx0 < minX) minX = bx0; if (by0 < minY) minY = by0;
+    if (bx1 > maxX) maxX = bx1; if (by1 > maxY) maxY = by1;
+  }
+  if (!isFinite(minX)) { minX = minY = maxX = maxY = 0; }
+
+  // SHP header (100 bytes)
+  const shpHdr = Buffer.alloc(100);
+  shpHdr.writeInt32BE(9994, 0);         // magic
+  shpHdr.writeInt32BE(fileLength, 24);  // file length
+  shpHdr.writeInt32LE(1000, 28);        // version
+  shpHdr.writeInt32LE(shpType, 32);     // shape type
+  shpHdr.writeDoubleLE(minX, 36);
+  shpHdr.writeDoubleLE(minY, 44);
+  shpHdr.writeDoubleLE(maxX, 52);
+  shpHdr.writeDoubleLE(maxY, 60);
+
+  const shp = Buffer.concat([shpHdr, body]);
+
+  // SHX (100-byte header + 8 bytes per record)
+  const shxLength = 50 + shxEntries.length * 4; // in 16-bit words
+  const shxHdr = Buffer.alloc(100);
+  shpHdr.copy(shxHdr);
+  shxHdr.writeInt32BE(shxLength, 24);
+  const shxBody = Buffer.alloc(shxEntries.length * 8);
+  shxEntries.forEach(({ offset, length }, i) => {
+    shxBody.writeInt32BE(offset, i * 8);
+    shxBody.writeInt32BE(length, i * 8 + 4);
+  });
+
+  return { shp, shx: Buffer.concat([shxHdr, shxBody]) };
+}
+
+function buildDbf(features: any[]): Buffer {
+  const allProps = features.map(f => f.properties ?? {});
+  // Collect field names (max 10 chars, exclude internals)
+  const fieldNames = [...new Set(
+    allProps.flatMap(p => Object.keys(p))
+  )].filter(k => !["dataset_id", "_fid"].includes(k))
+    .map(k => k.slice(0, 10));
+
+  const numRecords = features.length;
+  const headerSize = 32 + fieldNames.length * 32 + 1;
+  const recordSize = 1 + fieldNames.length * 254; // 1 deletion flag + 254 per field
+
+  // Header
+  const hdr = Buffer.alloc(32, 0);
+  hdr.writeUInt8(0x03, 0);                            // version
+  const now = new Date();
+  hdr.writeUInt8(now.getFullYear() - 1900, 1);
+  hdr.writeUInt8(now.getMonth() + 1, 2);
+  hdr.writeUInt8(now.getDate(), 3);
+  hdr.writeInt32LE(numRecords, 4);
+  hdr.writeInt16LE(headerSize, 8);
+  hdr.writeInt16LE(recordSize, 10);
+
+  // Field descriptors (32 bytes each)
+  const fieldDescs = fieldNames.map(name => {
+    const fd = Buffer.alloc(32, 0);
+    fd.write(name.padEnd(11, "\0").slice(0, 11), 0, "ascii");
+    fd.writeUInt8(0x43, 11); // 'C' = character
+    fd.writeUInt8(254, 16);  // field length
+    fd.writeUInt8(0, 17);    // decimal count
+    return fd;
+  });
+
+  const terminator = Buffer.from([0x0D]);
+
+  // Records
+  const records = allProps.map(props => {
+    const rec = Buffer.alloc(recordSize, 0x20); // space-padded
+    rec.writeUInt8(0x20, 0); // not deleted
+    fieldNames.forEach((name, i) => {
+      // Find original key (before slice to 10)
+      const origKey = Object.keys(props).find(k => k.slice(0, 10) === name) ?? name;
+      const val = String(props[origKey] ?? "").slice(0, 254);
+      rec.write(val.padEnd(254, " "), 1 + i * 254, "utf8");
+    });
+    return rec;
+  });
+
+  return Buffer.concat([hdr, ...fieldDescs, terminator, ...records, Buffer.from([0x1A])]);
+}
+
+const WGS84_PRJ = `GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]`;
+
+
+
+// GET /datasets/:datasetId/export/shapefile
+app.get("/datasets/:datasetId/export/shapefile", async (c) => {
+  const { datasetId } = c.req.param();
+  const table = c.req.query("table") ?? "polygons";
+
+  if (!["points", "lines", "polygons"].includes(table)) {
+    return c.json(badRequest("BAD_TABLE", "Invalid table"), 400);
+  }
+
+  const rows = await sql.unsafe(
+    `SELECT id::text, props, ST_AsGeoJSON(geom)::json AS geometry
+     FROM ${table} WHERE dataset_id = $1::uuid`,
+    [datasetId]
+  ) as any[];
+
+  if (!rows.length) return c.json(badRequest("EMPTY", "No features found"), 404);
+
+  const features = rows.map((r: any) => {
+    let props = r.props ?? {};
+    if (typeof props === "string") { try { props = JSON.parse(props); } catch { props = {}; } }
+    delete props.dataset_id; delete props._fid;
+    return { type: "Feature", geometry: r.geometry, properties: props };
+  });
+
+  // Determine shape type from first valid geometry
+  const firstGeom = features.find(f => f.geometry)?.geometry;
+  const shpType = firstGeom ? geomToShpType(firstGeom.type) : SHP_NULL;
+
+  const { shp, shx } = buildShpShx(features, shpType);
+  const dbf = buildDbf(features);
+
+  const zip = new AdmZip();
+  zip.addFile("layer.shp", shp);
+  zip.addFile("layer.shx", shx);
+  zip.addFile("layer.dbf", dbf);
+  zip.addFile("layer.prj", Buffer.from(WGS84_PRJ));
+
+  return new Response(zip.toBuffer(), {
+    headers: {
+      "Content-Type": "application/zip",
+      "Content-Disposition": `attachment; filename="layer.zip"`,
+    },
+  });
+});
 
 // GET /datasets/:datasetId/columns
 app.get("/datasets/:datasetId/columns", async (c) => {
