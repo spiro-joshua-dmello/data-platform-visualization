@@ -30,7 +30,10 @@ type PendingChange =
   | { kind: "delete"; featureId: string;   table: string };
 
 type EditMode = "none" | "select" | "add-point" | "draw-line" | "draw-polygon" | "move-feature";
-
+type SessionAction =
+  | { kind: "added";   feature: GeoFeature; dbId: string; table: string }
+  | { kind: "deleted"; feature: GeoFeature; dbId: string; table: string }
+  | { kind: "edited";  feature: GeoFeature; prevFeature: GeoFeature; table: string };
 
 export const BASEMAPS = {
   "dark": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
@@ -161,13 +164,14 @@ function makeCircleGeoJSON(lng: number, lat: number, radiusKm: number, steps = 6
 // ── AttributeModal ────────────────────────────────────────────────────────────
 
 function AttributeModal({
-  title, feature, table, isNew, schemaKeys, onClose, onSaved,
+  title, feature, table, isNew, schemaKeys, datasetId, onClose, onSaved,
 }: {
   title: string;
   feature: GeoFeature;
   table: string;
   isNew?: boolean;
   schemaKeys?: string[];
+  datasetId?: string;          // ← NEW
   onClose: () => void;
   onSaved: (updated: GeoFeature) => void;
 }) {
@@ -192,7 +196,6 @@ function AttributeModal({
     setError("");
     try {
       if (isNew) {
-        // New feature: POST directly to backend, bypass pending bar entirely
         const correctTable = (feature.properties._table as string) ?? table;
         const geomType = feature.geometry?.type;
         const safeTable =
@@ -200,12 +203,26 @@ function AttributeModal({
           (geomType === "LineString" || geomType === "MultiLineString") ? "lines"    :
           (geomType === "Point"      || geomType === "MultiPoint")      ? "points"   :
           correctTable;
-        const res = await fetch(`${API}/datasets/${(feature.properties as any)._datasetId ?? ""}/features`, {
+        const resolvedDatasetId = datasetId ?? (feature.properties as any)._datasetId ?? "";
+        const res = await fetch(`${API}/datasets/${resolvedDatasetId}/features`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ geometry: feature.geometry, properties: props, table: safeTable }),
         });
         if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();                          // ← capture DB response
+        const dbId = data.id ?? feature.id;                    // ← real DB uuid
+        onSaved({
+          ...feature,
+          id: dbId,                                            // ← pass real id back
+          properties: {
+            ...feature.properties,
+            ...props,
+            _sanitized: props,
+            _fid: dbId,                                        // ← store for undo
+            _table: safeTable,
+          },
+        });
       } else {
         const res = await fetch(`${API}/features/${table}/${feature.id}`, {
           method: "PATCH",
@@ -396,6 +413,7 @@ function PendingBar({ pending, onSaveToLayer, onSaveToDataset, onDiscard, saving
       borderRadius: 12, padding: "10px 16px",
       display: "flex", alignItems: "center", gap: 10,
       boxShadow: "0 8px 32px rgba(0,0,0,0.6)", whiteSpace: "nowrap",
+      pointerEvents: "auto",
     }}>
       <span style={{ fontSize: 13, color: "#f59e0b", fontWeight: 600 }}>
         ● {parts.join(", ")} unsaved
@@ -435,6 +453,7 @@ function ConfirmBar({ label, onConfirm, onCancel }: {
       borderRadius: 12, padding: "10px 16px",
       display: "flex", alignItems: "center", gap: 12,
       boxShadow: "0 8px 32px rgba(0,0,0,0.5)", whiteSpace: "nowrap",
+      pointerEvents: "auto",
     }}>
       <span style={{ fontSize: 13, color: "#e7eaf0" }}>{label}</span>
       <button onClick={onConfirm} style={{
@@ -454,6 +473,7 @@ function ConfirmBar({ label, onConfirm, onCancel }: {
 function EditToolbar({
   editMode, setEditMode, activeDataset, loadedCount,
   onExitEdit, onLoadFeatures, onMoveMode,
+  canUndo, canRedo, onUndo, onRedo,          // ← NEW
 }: {
   editMode: EditMode;
   setEditMode: (m: EditMode) => void;
@@ -462,6 +482,10 @@ function EditToolbar({
   onExitEdit: () => void;
   onLoadFeatures: () => void;
   onMoveMode: () => void;
+  canUndo: boolean;                          // ← NEW
+  canRedo: boolean;                          // ← NEW
+  onUndo: () => void;                        // ← NEW
+  onRedo: () => void;                        // ← NEW
 }) {
   if (!activeDataset) return null;
 
@@ -484,6 +508,7 @@ function EditToolbar({
       borderRadius: 12, padding: "8px 12px",
       display: "flex", alignItems: "center", gap: 8,
       boxShadow: "0 8px 32px rgba(0,0,0,0.6)",
+      pointerEvents: "auto",
     }}>
       <div style={{ fontSize: 12, color: "#a5adbb", paddingRight: 8, borderRight: "1px solid #3a4255" }}>
         ✏️ <strong style={{ color: "#e7eaf0" }}>{activeDataset.name}</strong>
@@ -501,6 +526,20 @@ function EditToolbar({
       {(activeDataset.renderType === "polygon" || activeDataset.renderType === "mixed") && (
         <button onClick={() => setEditMode("draw-polygon")} style={btn(editMode === "draw-polygon")}>＋ Polygon</button>
       )}
+      {/* ↓ ADD HERE — divider then Undo/Redo then Exit */}
+      <div style={{ width: 1, height: 20, background: "#3a4255", margin: "0 2px" }} />
+      <button
+        onClick={onUndo}
+        disabled={!canUndo}
+        title="Undo (Ctrl+Z)"
+        style={{ ...btn(false), opacity: canUndo ? 1 : 0.35, cursor: canUndo ? "pointer" : "not-allowed", padding: "7px 10px" }}
+      >↩ Undo</button>
+      <button
+        onClick={onRedo}
+        disabled={!canRedo}
+        title="Redo (Ctrl+Y)"
+        style={{ ...btn(false), opacity: canRedo ? 1 : 0.35, cursor: canRedo ? "pointer" : "not-allowed", padding: "7px 10px" }}
+      >↪ Redo</button>
       <button onClick={onExitEdit} style={btn(false, true)}>⏹ Exit</button>
     </div>
   );
@@ -629,6 +668,7 @@ function ExitDialog({ onSaveAndExit, onExitWithout, onCancel, saving }: {
         background: "#111316", border: "1px solid #232832", borderRadius: 14,
         padding: 24, width: 340, display: "grid", gap: 16,
         boxShadow: "0 24px 60px rgba(0,0,0,0.7)",
+        pointerEvents: "auto",
       }}>
         <div>
           <div style={{ fontWeight: 700, fontSize: 15, color: "#e7eaf0" }}>Unsaved changes</div>
@@ -787,13 +827,22 @@ export function MapView() {
 
   const [editFeatures, setEditFeatures]       = useState<GeoFeature[]>([]);
   const [localEditMode, setLocalEditMode]     = useState<EditMode>("none");
-  useEffect(() => { editFeaturesRef.current = editFeatures; }, [editFeatures]);
+
   const [selectedFeature, setSelectedFeature] = useState<GeoFeature | null>(null);
   const [selectionCount, setSelectionCount]   = useState(0);
   const [showAttrModal, setShowAttrModal]     = useState(false);
   const [attrModalIsNew, setAttrModalIsNew]   = useState(false);
   const [drawVertices, setDrawVertices]       = useState<[number, number][]>([]);
   const [pendingChanges, setPendingChanges]   = useState<PendingChange[]>([]);
+  // ── Undo / Redo history ───────────────────────────────────────────────────
+  const [sessionActions, setSessionActions] = useState<SessionAction[]>([]);
+  const [redoActions,    setRedoActions]    = useState<SessionAction[]>([]);
+  // Refs so that closures (keyboard handler) always see current values
+  const editFeaturesSnapshotRef  = useRef<GeoFeature[]>([]);
+  const pendingChangesSnapshotRef = useRef<PendingChange[]>([]);
+
+  const sessionActionsRef = useRef<SessionAction[]>([]);   
+  const redoActionsRef    = useRef<SessionAction[]>([]);
   const [savingAll, setSavingAll]             = useState(false);
   const [tileKey, setTileKey]                 = useState(0);
   const [serverSchema, setServerSchema]       = useState<string[]>([]);
@@ -806,7 +855,11 @@ export function MapView() {
     activeDataset?.renderType === "line"  ? "lines"  : "polygons";
 
   
-  // ── Move-feature mouse drag (raw DOM) ────────────────────────────────────
+  useEffect(() => { editFeaturesRef.current = editFeatures; }, [editFeatures]);
+  useEffect(() => { editFeaturesSnapshotRef.current  = editFeatures;  }, [editFeatures]);  
+  useEffect(() => { pendingChangesSnapshotRef.current = pendingChanges; }, [pendingChanges]); 
+  useEffect(() => { sessionActionsRef.current = sessionActions; }, [sessionActions]);  
+  useEffect(() => { redoActionsRef.current    = redoActions;    }, [redoActions]); 
   // ── Move-feature mouse drag ───────────────────────────────────────────────
   useEffect(() => {
     console.log("🟣 move useEffect ran, mode=", localEditMode);
@@ -937,6 +990,18 @@ export function MapView() {
     }
   }, [activeDatasetId]);
 
+  // ← ADD THE KEYBOARD SHORTCUT useEffect RIGHT HERE:
+  useEffect(() => {
+    if (activeDatasetId === null) return;
+    function onKey(e: KeyboardEvent) {
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (ctrl && !e.shiftKey && e.key === "z") { e.preventDefault(); handleUndo(); }
+      if (ctrl && (e.key === "y" || (e.shiftKey && e.key === "z"))) { e.preventDefault(); handleRedo(); }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeDatasetId]);
+
   useEffect(() => {
     if (!activeDatasetId) { setServerSchema([]); return; }
 
@@ -1006,7 +1071,7 @@ export function MapView() {
         properties: { _pending: true, _sanitized: {} },
       };
       setEditFeatures((fs) => [...fs, tmpFeat]);
-      stageChange({ kind: "add", feature: tmpFeat, table: "points" });
+      
       setSelectedFeature(tmpFeat);
       setAttrModalIsNew(true);
       setShowAttrModal(true);
@@ -1128,6 +1193,8 @@ export function MapView() {
     setSelectedFeature(null);
     setDrawVertices([]);
     setPendingChanges([]);
+    setSessionActions([]);   
+    setRedoActions([]);   
     setActiveDatasetId(null);
     setTileKey((k) => k + 1);
   }
@@ -1139,30 +1206,80 @@ export function MapView() {
 
   // ── Stage change ─────────────────────────────────────────────────────────
   function stageChange(change: PendingChange) {
-    setPendingChanges((prev) => {
-      const next = [...prev];
-      if (change.kind === "add") {
-        const idx = next.findIndex((c) => c.kind === "add" && (c as any).feature?.id === change.feature.id);
-        if (idx >= 0) next[idx] = change; else next.push(change);
-      } else if (change.kind === "edit") {
-        const addIdx = next.findIndex((c) => c.kind === "add" && (c as any).feature?.id === change.feature.id);
-        if (addIdx >= 0) {
-          (next[addIdx] as any).feature = change.feature;
+
+      setPendingChanges((prev) => {
+        const next = [...prev];
+        if (change.kind === "add") {
+          const idx = next.findIndex((c) => c.kind === "add" && (c as any).feature?.id === change.feature.id);
+          if (idx >= 0) next[idx] = change; else next.push(change);
+        } else if (change.kind === "edit") {
+          const addIdx = next.findIndex((c) => c.kind === "add" && (c as any).feature?.id === change.feature.id);
+          if (addIdx >= 0) {
+            (next[addIdx] as any).feature = change.feature;
+          } else {
+            const editIdx = next.findIndex((c) => c.kind === "edit" && (c as any).feature?.id === change.feature.id);
+            if (editIdx >= 0) next[editIdx] = change; else next.push(change);
+          }
         } else {
-          const editIdx = next.findIndex((c) => c.kind === "edit" && (c as any).feature?.id === change.feature.id);
-          if (editIdx >= 0) next[editIdx] = change; else next.push(change);
+          const filtered = next.filter((c) =>
+            !(("feature" in c) && (c as any).feature?.id === (change as any).featureId)
+          );
+          filtered.push(change);
+          return filtered;
         }
-      } else {
-        const filtered = next.filter((c) =>
-          !(("feature" in c) && (c as any).feature?.id === (change as any).featureId)
-        );
-        filtered.push(change);
-        return filtered;
-      }
-      return next;
-    });
+        return next;
+      });
+    }
+
+
+
+    
+  function handleUndo() {
+    console.log("handleUndo called, sessionActionsRef.current.length:", sessionActionsRef.current.length, "sessionActions.length:", sessionActions.length);
+    const actions = sessionActionsRef.current;
+    if (actions.length === 0) return;
+    const last = actions[actions.length - 1];
+    console.log("last action:", last);
+    // Update state first (pure)
+    setSessionActions(actions.slice(0, -1));
+    setRedoActions((r) => [...r, last]);
+
+    // Side effect outside setter — no double-invoke problem
+    if (last.kind === "added") {
+      fetch(`${API}/features/${last.table}/${last.dbId}`, { method: "DELETE" })
+        .then((r) => { if (r.ok) setTileKey((k) => k + 1); })
+        .catch((e) => console.error("Undo delete failed:", e));
+    }
   }
 
+  function handleRedo() {
+    const redos = redoActionsRef.current;
+    if (redos.length === 0) return;
+    const last = redos[redos.length - 1];
+
+    // Update state first (pure)
+    setRedoActions(redos.slice(0, -1));
+
+    // Side effect outside setter
+    if (last.kind === "added") {
+      fetch(`${API}/datasets/${activeDatasetId}/features`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          geometry:   last.feature.geometry,
+          properties: propsForSave(last.feature),
+          table:      last.table,
+        }),
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          const newAction: SessionAction = { ...last, dbId: data.id ?? last.dbId };
+          setSessionActions((a) => [...a, newAction]);
+          setTileKey((k) => k + 1);
+        })
+        .catch((e) => console.error("Redo add failed:", e));
+    }
+  }
   // ── Save all ─────────────────────────────────────────────────────────────
 
   // Extract the user-entered properties correctly:
@@ -1257,15 +1374,30 @@ export function MapView() {
 
   function handleAttrSaved(updated: GeoFeature) {
     if (attrModalIsNew) {
-      // Feature was already saved directly to DB inside AttributeModal.handleSave
-      // Just clean up: remove from editFeatures, refresh the GeoJSON source
-      setEditFeatures((fs) => fs.filter((f) => f.id !== updated.id));
+      const geomType = updated.geometry?.type;
+      const table =
+        geomType === "Polygon"    || geomType === "MultiPolygon"    ? "polygons" :
+        geomType === "LineString" || geomType === "MultiLineString" ? "lines"    :
+        "points";
+      const dbId = (updated.properties?._fid ?? updated.id) as string;
+
+      console.log("handleAttrSaved — recording ONE action, dbId:", dbId);
+
+      // Only push if dbId is a real DB id (not pending-)
+      if (dbId.startsWith("pending-")) {
+        console.error("ERROR: dbId is still pending — AttributeModal did not return real DB id");
+        return;
+      }
+
+      setSessionActions((a) => [...a, { kind: "added", feature: updated, dbId, table }]);
+      setRedoActions([]);
+
+      setEditFeatures((fs) => fs.filter((f) => f.id !== selectedFeature?.id));
       setSelectedFeature(null);
       setShowAttrModal(false);
       setLocalEditMode("select");
       setTileKey((k) => k + 1);
     } else {
-      // Existing feature edit — stage the change as before
       setEditFeatures((fs) => {
         const existing = fs.find((f) => f.id === updated.id);
         const merged = { ...updated, geometry: updated.geometry ?? existing?.geometry ?? null };
@@ -1394,6 +1526,10 @@ export function MapView() {
             }
             setLocalEditMode("move-feature");
           }}
+          canUndo={sessionActions.length > 0}
+          canRedo={redoActions.length > 0}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
         />
       )}
 
@@ -1423,6 +1559,7 @@ export function MapView() {
           table={activeTable}
           isNew={attrModalIsNew}
           schemaKeys={attrModalIsNew ? activeSchema : undefined}
+          datasetId={activeDatasetId ?? undefined} 
           onClose={() => {
             if (attrModalIsNew) {
               setEditFeatures((fs) => fs.filter((f) => f.id !== selectedFeature.id));

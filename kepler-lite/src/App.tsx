@@ -9,6 +9,26 @@ const API = "/canvas-api";
 
 const T = { font: "'Inter', -apple-system, system-ui, sans-serif" };
 
+class MapViewWrapper extends React.Component<{}, { error: string | null }> {
+  constructor(props: {}) {
+    super(props);
+    this.state = { error: null };
+  }
+  componentDidCatch(error: Error) {
+    this.setState({ error: error.message + "\n" + error.stack });
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <pre style={{ color: "red", padding: 20, whiteSpace: "pre-wrap", fontSize: 12 }}>
+          {this.state.error}
+        </pre>
+      );
+    }
+    return <MapView />;
+  }
+}
+
 export default function App() {
   const { activeProjectId } = useAppStore();
 
@@ -123,7 +143,7 @@ export default function App() {
   return (
     <div style={{ position: "relative", width: "100vw", height: "100vh", overflow: "hidden" }}>
       <main style={{ position: "absolute", inset: 0 }}>
-        <MapView />
+        <MapViewWrapper />
       </main>
       <FeltUI />
     </div>
