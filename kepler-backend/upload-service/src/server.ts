@@ -11,6 +11,7 @@ import { DOMParser } from "@xmldom/xmldom";
 import AdmZip from "adm-zip";
 import shapefile from "shapefile";
 import { writeShapefile } from "write-shapefile";
+import { syncAthenaToPostgres, isAthenaConfigured, checkRateLimit } from "./athena-sync.js";
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
 const { pick } = require("stream-json/filters/Pick");

@@ -3,6 +3,7 @@ import { useAppStore, type Annotation, type ActiveTool } from "./store";
 import { UploadPanel } from "./panels/UploadPanel";
 import { createPortal } from "react-dom";
 import { ProjectsPanel } from "./panels/ProjectsPanel";
+import AthenaPanel from "./panels/AthenaPanel";
 const API = "/canvas-api";
 
 
@@ -951,6 +952,114 @@ function ToolButton({ t, isActive, onClick }: {
   );
 }
 
+
+function UploadAthenaTabs({ onClose }: { onClose: () => void }) {
+  const [tab, setTab] = React.useState<"upload" | "athena">("upload");
+  const { addDataset, addLayer, setViewState, activeProjectId } = useAppStore();
+ 
+  /** Mirrors addUploadedDatasetAndLayer in UploadPanel.tsx exactly */
+  function handleDatasetCreated(resp: {
+    datasetId: string;
+    suggestedLayerType?: string;
+    renderType?: string;
+    bounds?: [number, number, number, number] | null;
+  }, label: string) {
+    const datasetId = resp.datasetId;
+    const layerId = `${datasetId}-layer`;
+ 
+    addDataset({
+      id: datasetId,
+      name: label,
+      type: "vector-tile",
+      datasetId,
+      renderType: (resp.renderType ?? "point") as any,
+      bounds: resp.bounds ?? null,
+    });
+ 
+    addLayer({
+      id: layerId,
+      datasetId,
+      name: label,
+      type: (resp.suggestedLayerType ?? "circle") as any,
+      visible: true,
+      opacity: 1,
+      color: [0, 128, 255],
+    });
+ 
+    if (resp.bounds) {
+      const [minLng, minLat, maxLng, maxLat] = resp.bounds;
+      setViewState({
+        longitude: (minLng + maxLng) / 2,
+        latitude: (minLat + maxLat) / 2,
+        zoom: 10,
+        pitch: 0,
+        bearing: 0,
+      });
+    }
+ 
+    // Close toolbar dropdown after successful sync
+    onClose();
+  }
+ 
+  return (
+    <div style={{
+      position: "absolute", top: "calc(100% + 10px)", left: "50%",
+      transform: "translateX(-50%)",
+      width: 360, zIndex: 200,
+      background: T.card, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)",
+      borderRadius: T.radius, border: `1px solid ${T.border}`,
+      boxShadow: "0 8px 32px rgba(0,0,0,0.14)", overflow: "hidden",
+    }}>
+      {/* Header with tabs */}
+      <div style={{
+        display: "flex", alignItems: "center", justifyContent: "space-between",
+        padding: "10px 14px", borderBottom: `1px solid ${T.border}`,
+      }}>
+        {/* Tab switcher */}
+        <div style={{ display: "flex", gap: 2, background: T.hover, borderRadius: 8, padding: 2 }}>
+          {(["upload", "athena"] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => setTab(t)}
+              style={{
+                padding: "4px 12px", borderRadius: 6, border: "none", cursor: "pointer",
+                fontSize: 12, fontWeight: 600, fontFamily: T.font,
+                background: tab === t ? T.card : "transparent",
+                color: tab === t ? T.text : T.textMuted,
+                boxShadow: tab === t ? "0 1px 3px rgba(0,0,0,0.08)" : "none",
+                transition: "all 0.12s",
+              }}
+            >
+              {t === "upload" ? "📁 Upload" : "⚡ Athena"}
+            </button>
+          ))}
+        </div>
+ 
+        {/* Close button */}
+        <IconBtn onClick={onClose}>
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+            <path d="M3 3l10 10M13 3L3 13" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+          </svg>
+        </IconBtn>
+      </div>
+ 
+      {/* Panel body */}
+      <div style={{ padding: 14 }}>
+        {tab === "upload" && <UploadPanel />}
+        {tab === "athena" && (
+          <AthenaPanel
+            projectId={activeProjectId ?? "default"}
+            onDatasetCreated={(resp) =>
+              handleDatasetCreated(resp, resp.datasetName ?? "Athena Dataset")
+            }
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+
 // ─── Top Toolbar ──────────────────────────────────────────────────────────────
 function MapToolbar() {
   const { activeTool, setActiveTool, measurePoints, measureMode, setMeasureMode, setMeasurePoints } = useAppStore() as any;
@@ -1087,29 +1196,7 @@ function MapToolbar() {
 
       {/* Upload dropdown — appears below toolbar when upload tool is active */}
       {tool === "upload" && (
-        <div style={{
-          position: "absolute", top: "calc(100% + 10px)", left: "50%",
-          transform: "translateX(-50%)",
-          width: 300, zIndex: 200,
-          background: T.card, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)",
-          borderRadius: T.radius, border: `1px solid ${T.border}`,
-          boxShadow: "0 8px 32px rgba(0,0,0,0.14)", overflow: "hidden",
-        }}>
-          <div style={{
-            display: "flex", alignItems: "center", justifyContent: "space-between",
-            padding: "10px 14px", borderBottom: `1px solid ${T.border}`,
-          }}>
-            <span style={{ fontSize: 13, fontWeight: 700, color: T.text, fontFamily: T.font }}>Upload file</span>
-            <IconBtn onClick={() => setActiveTool("pointer")}>
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-                <path d="M3 3l10 10M13 3L3 13" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
-              </svg>
-            </IconBtn>
-          </div>
-          <div style={{ padding: 14 }}>
-            <UploadPanel />
-          </div>
-        </div>
+        <UploadAthenaTabs onClose={() => setActiveTool("pointer")} />
       )}
     </div>
   );
