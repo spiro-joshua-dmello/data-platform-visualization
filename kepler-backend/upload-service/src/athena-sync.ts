@@ -159,6 +159,8 @@ function getAthenaClient(): InstanceType<typeof AthenaQuery> {
  * The caller is responsible for calling registerDataset() afterwards
  * (same as the CSV upload path in server.ts).
  */
+// athena-sync.ts
+
 export async function syncAthenaToPostgres(
   sql: ReturnType<typeof postgres>,
   opts: AthenaSyncOptions
@@ -168,15 +170,18 @@ export async function syncAthenaToPostgres(
     projectId,
     lngColumn = "location_nc_lng",
     latColumn = "location_nc_lat",
-    limit = 50_000,
+    limit = 50,   // ← was 50_000
   } = opts;
 
-  // Inject LIMIT if the caller didn't include one
+  // Hard cap — clamp whatever the caller passes to 50 during prototyping
+  const safeCap = Math.min(limit, 50);  // ← add this line
+
+  // Rewrite the existing LIMIT in the SQL or inject one
   const hasLimit = /\bLIMIT\s+\d+/i.test(opts.sql);
   const safeSql = hasLimit
-    ? opts.sql
-    : `${opts.sql.trimEnd().replace(/;$/, "")} LIMIT ${limit}`;
-
+    ? opts.sql.replace(/\bLIMIT\s+\d+/i, `LIMIT ${safeCap}`)  // ← override existing LIMIT
+    : `${opts.sql.trimEnd().replace(/;$/, "")} LIMIT ${safeCap}`;
+    
   // ── 1. Rate-limit check ───────────────────────────────────────────────────
   // record=true consumes a slot atomically — if the query is rejected the
   // timestamp is never pushed, so the slot isn't wasted.
@@ -240,8 +245,7 @@ export async function syncAthenaToPostgres(
       // Strip raw geometry columns from props — they live in the geom column
       const props: Record<string, unknown> = { dataset_id: datasetId };
       for (const [k, v] of Object.entries(row)) {
-        if (k === lngColumn || k === latColumn) continue;
-        props[k] = v;
+        props[k] = v;  // keep ALL columns including lat/lng
       }
 
       batch.push({ lng, lat, props });

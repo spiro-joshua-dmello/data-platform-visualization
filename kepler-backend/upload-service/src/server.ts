@@ -12,6 +12,7 @@ import AdmZip from "adm-zip";
 import shapefile from "shapefile";
 import { writeShapefile } from "write-shapefile";
 import { syncAthenaToPostgres, isAthenaConfigured, checkRateLimit } from "./athena-sync.js";
+
 const { chain } = require("stream-chain");
 const { parser } = require("stream-json");
 const { pick } = require("stream-json/filters/Pick");
@@ -1994,6 +1995,242 @@ app.post("/datasets/:datasetId/features", async (c) => {
   return c.json({ ok: true, id: (row as any).id });
 });
 
+// ── Google Sheets routes ──────────────────────────────────────────────────────
+
+app.post("/datasets/sheets/sync", async (c) => {
+  let body: {
+    datasetName?: string;
+    sheetUrl?: string;
+    lngColumn?: string;
+    latColumn?: string;
+    wktColumn?: string;
+  };
+
+  try { body = await c.req.json(); } catch {
+    return c.json({ ok: false, code: "BAD_JSON", error: "Request body must be JSON." }, 400);
+  }
+
+  const { datasetName, sheetUrl, lngColumn, latColumn, wktColumn } = body;
+
+  if (!datasetName?.trim())
+    return c.json({ ok: false, code: "MISSING_NAME", error: "datasetName is required." }, 400);
+  if (!sheetUrl?.trim())
+    return c.json({ ok: false, code: "MISSING_URL", error: "sheetUrl is required." }, 400);
+
+  function toGoogleSheetsCsvUrl(rawUrl: string): string {
+    const url = new URL(rawUrl.trim());
+
+    if (url.hostname !== "docs.google.com") return rawUrl.trim();
+
+    const path = url.pathname;
+    const gid = url.searchParams.get("gid") ?? "0";
+
+    const pubEmbedMatch = path.match(/\/spreadsheets\/d\/e\/([^/]+)/);
+    if (pubEmbedMatch) {
+      return `https://docs.google.com/spreadsheets/d/e/${pubEmbedMatch[1]}/pub?output=csv&gid=${gid}`;
+    }
+
+    const spreadsheetMatch = path.match(/\/spreadsheets\/d\/([^/]+)/);
+    if (spreadsheetMatch) {
+      const hashGid = url.hash.match(/gid=(\d+)/)?.[1] ?? gid;
+      return `https://docs.google.com/spreadsheets/d/${spreadsheetMatch[1]}/export?format=csv&gid=${hashGid}`;
+    }
+
+    throw new Error(
+      "Unrecognised Google Sheets URL. Supported:\n" +
+      "  • /spreadsheets/d/{ID}/edit\n" +
+      "  • /spreadsheets/d/{ID}/edit#gid=123\n" +
+      "  • /spreadsheets/d/e/{KEY}/pubhtml?gid=123"
+    );
+  }
+
+  let csvUrl: string;
+  try {
+    csvUrl = toGoogleSheetsCsvUrl(sheetUrl.trim());
+  } catch (err: any) {
+    return c.json({ ok: false, code: "INVALID_URL", error: err.message }, 400);
+  }
+
+  // ── Fetch the CSV ──────────────────────────────────────────────────────────
+  let csvText: string;
+  try {
+    const res = await fetch(csvUrl);
+    if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+    csvText = await res.text();
+  } catch (err: any) {
+    return c.json({ ok: false, code: "FETCH_ERROR", error: `Could not fetch sheet: ${err.message}` }, 502);
+  }
+
+  // ── Parse CSV ──────────────────────────────────────────────────────────────
+  const parsed = Papa.parse(stripUtf8Bom(csvText), {
+    header: true,
+    dynamicTyping: true,
+    skipEmptyLines: true,
+  });
+
+  const rows = parsed.data as any[];
+  if (!rows.length)
+    return c.json({ ok: false, code: "EMPTY_SHEET", error: "Sheet has no data rows." }, 400);
+
+  const fields = Object.keys(rows[0]);
+  const sampleRows = rows.slice(0, 10);
+
+  // ── Auto-detect columns — name-based first, then value-based ───────────────
+  const suggestions = pickCsvSuggestions(fields);
+
+  // Value-based WKT detection: scan sample rows for any column containing
+  // WKT strings like "POINT(...)", "LINESTRING(...)", "POLYGON(...)"
+  const WKT_PATTERN = /^\s*(POINT|LINESTRING|POLYGON|MULTIPOINT|MULTILINESTRING|MULTIPOLYGON)\s*\(/i;
+
+  function detectWktColumnFromValues(fields: string[], sampleRows: any[]): string | null {
+    for (const field of fields) {
+      const hits = sampleRows.filter((r) => WKT_PATTERN.test(String(r[field] ?? ""))).length;
+      if (hits >= Math.min(2, sampleRows.length)) return field;
+    }
+    return null;
+  }
+
+  // Value-based lat/lng detection: find numeric columns in [-90,90] and [-180,180]
+  function detectLatLngFromValues(fields: string[], sampleRows: any[]): { lat: string | null; lng: string | null } {
+    const candidates: string[] = [];
+    for (const field of fields) {
+      const vals = sampleRows.map((r) => Number(r[field])).filter((v) => Number.isFinite(v));
+      if (vals.length >= Math.min(2, sampleRows.length)) candidates.push(field);
+    }
+
+    // Among numeric candidates, find columns whose values fit lat/lng ranges
+    const latCandidates = candidates.filter((f) => {
+      const vals = sampleRows.map((r) => Number(r[f]));
+      return vals.every((v) => v >= -90 && v <= 90);
+    });
+    const lngCandidates = candidates.filter((f) => {
+      const vals = sampleRows.map((r) => Number(r[f]));
+      return vals.every((v) => v >= -180 && v <= 180);
+    });
+
+    // Prefer the narrower range column as lat, wider as lng
+    const lat = latCandidates[0] ?? null;
+    const lng = lngCandidates.find((f) => f !== lat) ?? null;
+    return { lat, lng };
+  }
+
+  const detectedWktFromValues = detectWktColumnFromValues(fields, sampleRows);
+  const detectedLatLngFromValues = detectLatLngFromValues(fields, sampleRows);
+
+  // Priority: user-provided > name-based > value-based
+  const resolvedWkt   = wktColumn  ?? suggestions.wktColumn  ?? detectedWktFromValues;
+  const resolvedLat   = latColumn  ?? suggestions.latColumn  ?? detectedLatLngFromValues.lat;
+  const resolvedLng   = lngColumn  ?? suggestions.lngColumn  ?? detectedLatLngFromValues.lng;
+
+  // WKT takes priority over lat/lng
+  const geometryCol = resolvedWkt;
+
+  console.log("[sheets] detected columns →", { resolvedLat, resolvedLng, resolvedWkt });
+
+  const projectId = getProjectId(c);
+  const startedAt = Date.now();
+  const datasetId = crypto.randomUUID();
+
+  
+  // ── Auto-increment dataset name if one already exists ─────────────────────
+  const resolveUniqueDatasetName = async (baseName: string, projectId: string): Promise<string> => {
+    const existing = await sql<{ name: string }[]>`
+      SELECT name FROM datasets WHERE project_id = ${projectId} AND name LIKE ${baseName + "%"}
+    `;
+    const names = new Set(existing.map((r) => r.name));
+    if (!names.has(baseName)) return baseName;
+    let i = 1;
+    while (names.has(`${baseName} (${i})`)) i++;
+    return `${baseName} (${i})`;
+  };
+
+  const resolvedName = await resolveUniqueDatasetName(datasetName.trim(), projectId);
+  console.log("[sheets] resolvedName →", resolvedName); // ← add this
+  // ── Insert rows ────────────────────────────────────────────────────────────
+  let inserted = 0;
+  let skipped = 0;
+  const geomTypes = new Set<string>();
+
+  await sql.begin(async (tx) => {
+    for (const r of rows) {
+      const props = { ...r, dataset_id: datasetId };
+
+      // WKT geometry column path (POINT, LINESTRING, POLYGON, etc.)
+      if (geometryCol && r[geometryCol]) {
+        const wkt = String(r[geometryCol]).trim();
+        try {
+          const upper = wkt.toUpperCase();
+          let table = "points";
+          if (upper.startsWith("LINESTRING") || upper.startsWith("MULTILINESTRING")) {
+            table = "lines";
+            geomTypes.add(upper.startsWith("MULTI") ? "MultiLineString" : "LineString");
+          } else if (upper.startsWith("POLYGON") || upper.startsWith("MULTIPOLYGON")) {
+            table = "polygons";
+            geomTypes.add(upper.startsWith("MULTI") ? "MultiPolygon" : "Polygon");
+          } else {
+            geomTypes.add(upper.startsWith("MULTI") ? "MultiPoint" : "Point");
+          }
+          await tx.unsafe(
+            `INSERT INTO ${table} (dataset_id, project_id, geom, props)
+             VALUES ($1, $2, ST_SetSRID(ST_GeomFromText($3), 4326), $4::jsonb)`,
+            [datasetId, projectId, wkt, JSON.stringify(props)]
+          );
+          inserted++;
+        } catch { skipped++; }
+        continue;
+      }
+
+      // Lat/lng path
+      if (resolvedLat && resolvedLng) {
+        const lat = Number(r[resolvedLat]);
+        const lng = Number(r[resolvedLng]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
+            lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+          skipped++;
+          continue;
+        }
+        geomTypes.add("Point");
+        await tx.unsafe(
+          `INSERT INTO points (dataset_id, project_id, geom, props)
+           VALUES ($1, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326), $5::jsonb)`,
+          [datasetId, projectId, lng, lat, JSON.stringify(props)]
+        );
+        inserted++;
+        continue;
+      }
+
+      skipped++;
+    }
+  });
+
+  if (inserted === 0)
+    return c.json({
+      ok: false, code: "NO_VALID_ROWS",
+      error: "No valid geometries found. Check your lat/lng or geometry column names.",
+      skipped, detectedColumns: { lat: resolvedLat, lng: resolvedLng, wkt: geometryCol },
+    }, 400);
+
+  const geometryTypes = [...geomTypes];
+  const suggestedLayerType = inferSuggestedLayerTypeFromGeomTypes(geometryTypes);
+  const renderType = inferDatasetRenderType(geometryTypes);
+  await registerDataset(datasetId, resolvedName, renderType, projectId);
+  const bounds = await getDatasetBounds(datasetId);
+
+  return c.json({
+    ok: true, datasetId, datasetName: resolvedName,
+    inserted, skipped, bounds, geometryTypes,
+    suggestedLayerType, renderType,
+    tiles: {
+      points:   `${MARTIN_BASE}/points/{z}/{x}/{y}`,
+      lines:    `${MARTIN_BASE}/lines/{z}/{x}/{y}`,
+      polygons: `${MARTIN_BASE}/polygons/{z}/{x}/{y}`,
+    },
+    processingMs: Date.now() - startedAt,
+    detectedColumns: { lat: resolvedLat, lng: resolvedLng, wkt: geometryCol },
+  });
+});
+
+
 // GET /features/:table/:featureId — fetch single feature's full properties
 app.get("/features/:table/:featureId", async (c) => {
   const { table, featureId } = c.req.param();
@@ -2070,6 +2307,73 @@ app.get("/datasets/:datasetId/bounds", async (c) => {
   const bounds = await getDatasetBounds(datasetId);
   return c.json({ ok: true, bounds });
 });
+
+
+// ── Athena routes ─────────────────────────────────────────────────────────────  ← ADD HERE
+
+app.get("/datasets/athena/status", (c) => {
+  const rate = checkRateLimit(false);
+  return c.json({
+    ok: true,
+    athenaConfigured: isAthenaConfigured(),
+    rateLimit: {
+      used:       rate.used,
+      remaining:  rate.remaining,
+      limit:      rate.limit,
+      windowMs:   rate.windowMs,
+      resetsInMs: rate.resetsInMs,
+    },
+  });
+});
+
+app.post("/datasets/athena/sync", async (c) => {
+  if (!isAthenaConfigured()) {
+    return c.json({ ok: false, code: "ATHENA_NOT_CONFIGURED", error: "Athena environment variables are not set..." }, 503);
+  }
+
+  let body: { datasetName?: string; sql?: string; lngColumn?: string; latColumn?: string; limit?: number; };
+  try { body = await c.req.json(); } catch {
+    return c.json({ ok: false, code: "BAD_JSON", error: "Request body must be JSON." }, 400);
+  }
+
+  const { datasetName, sql: rawSql, lngColumn, latColumn, limit } = body;
+
+  if (!datasetName?.trim()) return c.json({ ok: false, code: "MISSING_NAME", error: "datasetName is required." }, 400);
+  if (!rawSql?.trim())      return c.json({ ok: false, code: "MISSING_SQL",  error: "sql is required." }, 400);
+
+  if (rawSql.trim().split(/\s+/)[0].toUpperCase() !== "SELECT")
+    return c.json({ ok: false, code: "SQL_NOT_SELECT", error: "Only SELECT queries are allowed." }, 400);
+
+  const projectId = getProjectId(c);
+  const startedAt = Date.now();
+
+
+
+  const datasetId = crypto.randomUUID();
+  let result: Awaited<ReturnType<typeof syncAthenaToPostgres>>;
+  try {
+    result = await syncAthenaToPostgres(sql, { datasetName: datasetName.trim(), datasetId, projectId, sql: rawSql, lngColumn, latColumn, limit });
+  } catch (err: any) {
+    const isRateLimit = err?.message?.includes("rate limit");
+    return c.json({ ok: false, code: isRateLimit ? "RATE_LIMIT_EXCEEDED" : "ATHENA_ERROR", error: err?.message ?? String(err) }, isRateLimit ? 429 : 500);
+  }
+
+  if (result.inserted === 0)
+    return c.json({ ok: false, code: "NO_VALID_ROWS", error: "No valid coordinates. Check lngColumn / latColumn.", skipped: result.skipped }, 400);
+
+  await registerDataset(datasetId, datasetName.trim(), "point", projectId);
+  const bounds = await getDatasetBounds(datasetId);
+
+  return c.json({
+    ok: true, datasetId,
+    inserted: result.inserted, skipped: result.skipped, bounds,
+    geometryTypes: ["Point"], suggestedLayerType: "circle", renderType: "point",
+    tiles: { points: `${MARTIN_BASE}/points/{z}/{x}/{y}` },
+    processingMs: Date.now() - startedAt,
+    meta: { queryMs: result.queryMs, insertMs: result.insertMs, columns: result.columns },
+  });
+});
+
 
 // ── Start server ──────────────────────────────────────────────────────────────
 

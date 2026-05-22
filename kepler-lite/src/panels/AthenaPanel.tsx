@@ -60,7 +60,7 @@ const DEFAULT_SQL = `SELECT
   location_nc_lng,
   location_nc_lat
 FROM prod_curated_db.mongo_stations
-LIMIT 5000`;
+LIMIT 50`;
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
@@ -73,7 +73,7 @@ export default function AthenaPanel({ onDatasetCreated, projectId }: Props) {
   const [sqlText, setSqlText] = useState(DEFAULT_SQL);
   const [lngColumn, setLngColumn] = useState("location_nc_lng");
   const [latColumn, setLatColumn] = useState("location_nc_lat");
-  const [limit, setLimit] = useState(50000);
+  const [limit, setLimit] = useState(50);
   const [replace, setReplace] = useState(true);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SyncResponse | null>(null);
@@ -241,7 +241,7 @@ export default function AthenaPanel({ onDatasetCreated, projectId }: Props) {
           style={styles.input}
           type="number"
           min={1}
-          max={500000}
+          max={50}
           value={limit}
           onChange={(e) => setLimit(Number(e.target.value))}
         />

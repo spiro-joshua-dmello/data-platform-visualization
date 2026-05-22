@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { ProjectsPanel } from "./panels/ProjectsPanel";
 import AthenaPanel from "./panels/AthenaPanel";
 const API = "/canvas-api";
-
+import SheetsPanel from "./panels/SheetsPanel";
 
 // ─── Basemap definitions (mirror of MapView for display) ─────────────────────
 const BASEMAP_OPTIONS: { id: string; label: string; preview: string }[] = [
@@ -954,7 +954,7 @@ function ToolButton({ t, isActive, onClick }: {
 
 
 function UploadAthenaTabs({ onClose }: { onClose: () => void }) {
-  const [tab, setTab] = React.useState<"upload" | "athena">("upload");
+  const [tab, setTab] = React.useState<"upload" | "athena" | "sheets">("upload");
   const { addDataset, addLayer, setViewState, activeProjectId } = useAppStore();
  
   /** Mirrors addUploadedDatasetAndLayer in UploadPanel.tsx exactly */
@@ -1017,7 +1017,7 @@ function UploadAthenaTabs({ onClose }: { onClose: () => void }) {
       }}>
         {/* Tab switcher */}
         <div style={{ display: "flex", gap: 2, background: T.hover, borderRadius: 8, padding: 2 }}>
-          {(["upload", "athena"] as const).map((t) => (
+          {(["upload", "athena", "sheets"] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -1030,7 +1030,7 @@ function UploadAthenaTabs({ onClose }: { onClose: () => void }) {
                 transition: "all 0.12s",
               }}
             >
-              {t === "upload" ? "📁 Upload" : "⚡ Athena"}
+              {t === "upload" ? "📁 Upload" : t === "athena" ? "⚡ Athena" : "📊 Sheets"}
             </button>
           ))}
         </div>
@@ -1051,6 +1051,15 @@ function UploadAthenaTabs({ onClose }: { onClose: () => void }) {
             projectId={activeProjectId ?? "default"}
             onDatasetCreated={(resp) =>
               handleDatasetCreated(resp, resp.datasetName ?? "Athena Dataset")
+            }
+        
+          />
+        )}
+        {tab === "sheets" && (
+          <SheetsPanel
+            projectId={activeProjectId ?? "default"}
+            onDatasetCreated={(resp) =>
+              handleDatasetCreated(resp, resp.datasetName ?? "Google Sheet")
             }
           />
         )}

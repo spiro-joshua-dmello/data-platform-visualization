@@ -30,4 +30,4 @@ COPY --from=builder /app/dist ./dist
 
 EXPOSE 5173
 
-CMD ["bun", "run", "node_modules/.bin/serve", "dist", "-p", "5173", "-s"]
+CMD ["bun", "run", "node_modules/.bin/serve", "dist", "-p", "5173", "-s", "--no-request-logging"]
