@@ -99,6 +99,7 @@ export async function inspectDataset(file: File): Promise<InspectResponse> {
       method: "POST",
       headers: projectHeaders(),
       body: form,
+      credentials: "include",
     });
   } catch (err: any) {
     throw {
@@ -130,6 +131,7 @@ export function uploadDatasetWithProgress(opts: {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${UPLOAD_BASE}/datasets/upload`);
+    xhr.withCredentials = true; 
     projectHeadersForXhr(xhr);
 
     xhr.upload.onprogress = (evt) => {
@@ -210,6 +212,7 @@ function uploadChunk(opts: {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${UPLOAD_BASE}/datasets/upload/chunk`);
+    xhr.withCredentials = true;
     projectHeadersForXhr(xhr);
 
     xhr.upload.onprogress = (evt) => {

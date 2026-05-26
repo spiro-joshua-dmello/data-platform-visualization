@@ -736,7 +736,10 @@ export function MapView() {
     zoomTarget, filterRules,
     setMapContextMenu,
     basemap,
+    setSelectedFids,
   } = useAppStore();
+  const rawFids = useAppStore((s) => s.selectedFids);
+  const selectedFids = rawFids instanceof Set ? rawFids : new Set<string>();
   // ADD this line immediately after the useAppStore destructure:
   const mapStyle = BASEMAPS[(basemap ?? "dark") as keyof typeof BASEMAPS];
   
@@ -1113,6 +1116,7 @@ export function MapView() {
     if (hits.length === 0) {
       setSelectedFeature(null);
       setSelectionCount(0);
+      setSelectedFids(new Set());   
       return;
     }
 
@@ -1125,6 +1129,7 @@ export function MapView() {
       setSelectedFeature(inEdits);
       setSelectionCount(count);
       setAttrModalIsNew(false);
+      setSelectedFids(new Set([inEdits.id])); 
       return;
     }
 
@@ -1140,7 +1145,8 @@ export function MapView() {
     });
     setSelectionCount(count);
     setAttrModalIsNew(false);
-
+    setSelectedFids(new Set([tempId])); 
+    
     // Then fetch full properties from API in the background
     if (fid && activeDatasetId) {
       fetch(`${API}/features/${activeTable}/${fid}`)
@@ -1864,6 +1870,40 @@ export function MapView() {
               </React.Fragment>
             );
           })}
+          {/* ── Attribute table selection highlight ── */}
+          {selectedFids.size > 0 && (() => {
+            // Find which dataset/layer corresponds to the open attr table layer
+            // We highlight by fetching from polygonGeoJSON which is already loaded
+            const allFeatures = Object.values(polygonGeoJSON).flatMap((fc: any) =>
+              (fc?.features ?? []).filter((f: any) => {
+                const fid = String(f.id ?? f.properties?._fid ?? "");
+                return selectedFids.has(fid);
+              })
+            );
+            if (allFeatures.length === 0) return null;
+            return (
+              <>
+                <Source
+                  id="attr-selection-highlight"
+                  type="geojson"
+                  data={{ type: "FeatureCollection", features: allFeatures }}
+                />
+                <Layer id="attr-sel-fill" type="fill" source="attr-selection-highlight"
+                  filter={["==", ["geometry-type"], "Polygon"]}
+                  paint={{ "fill-color": "#3b82f6", "fill-opacity": 0.3 }}
+                />
+                <Layer id="attr-sel-line" type="line" source="attr-selection-highlight"
+                  layout={{ "line-cap": "round", "line-join": "round" }}
+                  paint={{ "line-color": "#3b82f6", "line-width": 2.5, "line-opacity": 1 }}
+                />
+                <Layer id="attr-sel-point" type="circle" source="attr-selection-highlight"
+                  filter={["==", ["geometry-type"], "Point"]}
+                  paint={{ "circle-radius": 12, "circle-color": "#3b82f6", "circle-opacity": 0.25,
+                          "circle-stroke-color": "#3b82f6", "circle-stroke-width": 2.5 }}
+                />
+              </>
+            );
+          })()}
           {/* ── Selection highlight ── */}
           {selectedFeature && selectedFeature.geometry && (
             <>

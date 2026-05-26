@@ -3410,7 +3410,7 @@ function AttributeTable({ layerId, onClose, editMode }: {
   onClose: () => void;
   editMode: boolean;
 }) {
-  const { layers, datasets } = useAppStore();
+  const { layers, datasets, selectedFids, setSelectedFids } = useAppStore();
   const [minimized, setMinimized]     = useState(false);
   const [rows, setRows]               = useState<Record<string, string>[]>([]);
   const [cols, setCols]               = useState<string[]>([]);
@@ -3419,7 +3419,8 @@ function AttributeTable({ layerId, onClose, editMode }: {
   const [editingCell, setEditingCell] = useState<{ fid: string; col: string } | null>(null);
   const [editingVal, setEditingVal]   = useState("");
   const [savingCell, setSavingCell]   = useState<{ fid: string; col: string } | null>(null);
-
+  const [sortCol, setSortCol]   = useState<string | null>(null);
+  const [sortDir, setSortDir]   = useState<"asc" | "desc" | null>(null);
   const layer   = layers.find((l) => l.id === layerId);
   const dataset = datasets.find((d) => d.id === layer?.datasetId);
   const table   = dataset?.renderType === "point" ? "points" : dataset?.renderType === "line" ? "lines" : "polygons";
@@ -3486,6 +3487,39 @@ function AttributeTable({ layerId, onClose, editMode }: {
     setEditingVal(currentVal);
   }
 
+
+  const sortedRows = React.useMemo(() => {
+    if (!sortCol || !sortDir) return rows;
+    return [...rows].sort((a, b) => {
+      const av = a[sortCol] ?? "";
+      const bv = b[sortCol] ?? "";
+      const an = Number(av);
+      const bn = Number(bv);
+      const numeric = !isNaN(an) && !isNaN(bn);
+      const cmp = numeric ? an - bn : av.localeCompare(bv, undefined, { numeric: true, sensitivity: "base" });
+      return sortDir === "asc" ? cmp : -cmp;
+    });
+  }, [rows, sortCol, sortDir]);
+  function handleSortClick(col: string) {
+    if (sortCol !== col) { setSortCol(col); setSortDir("asc"); }
+    else if (sortDir === "asc") setSortDir("desc");
+    else { setSortCol(null); setSortDir(null); }
+  }
+
+  function handleRowClick(fid: string, e: React.MouseEvent) {
+    if (editMode) return; // don't interfere with edit mode
+    setSelectedFids((() => {
+      if (e.shiftKey || e.ctrlKey || e.metaKey) {
+        // multi-select: toggle this fid
+        const next = new Set(selectedFids);
+        next.has(fid) ? next.delete(fid) : next.add(fid);
+        return next;
+      }
+      // single select: if already the only one, deselect
+      if (selectedFids.size === 1 && selectedFids.has(fid)) return new Set();
+      return new Set([fid]);
+    })());
+  }
   if (!layer) return null;
   if (!dataset) return (
     <div style={{ background: T.card, borderTop: `1px solid ${T.border}`, padding: "14px 20px", fontFamily: T.font, fontSize: 13, color: T.red, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -3508,11 +3542,22 @@ function AttributeTable({ layerId, onClose, editMode }: {
               ✏️ Editing — click any cell to edit
             </span>
           )}
+          {selectedFids.size > 0 && (
+            <span style={{ fontSize: 11, color: T.accent, background: "rgba(37,99,235,0.1)", padding: "2px 8px", borderRadius: 999, fontWeight: 600 }}>
+              {selectedFids.size} selected
+            </span>
+          )}
         </div>
         <div style={{ display: "flex", gap: 2 }}>
+          {selectedFids.size > 0 && (
+            <IconBtn onClick={() => setSelectedFids(new Set())} title="Clear selection">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3 3l10 10M13 3L3 13" stroke={T.accent} strokeWidth="2" strokeLinecap="round"/></svg>
+            </IconBtn>
+          )}
           <IconBtn onClick={() => loadRows()} title="Refresh">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M13 8A5 5 0 1 1 8 3a5 5 0 0 1 3.5 1.5L13 6V2m0 4H9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg>
           </IconBtn>
+          
           <IconBtn onClick={() => setMinimized(!minimized)} title={minimized ? "Expand" : "Minimise"}>
             {minimized
               ? <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M4 10l4-4 4 4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/></svg>
@@ -3536,16 +3581,36 @@ function AttributeTable({ layerId, onClose, editMode }: {
             <table style={{ borderCollapse: "collapse", width: "100%", fontSize: 12, fontFamily: T.font }}>
               <thead>
                 <tr>
-                  <th style={{ padding: "6px 16px", textAlign: "left", color: T.textLight, fontWeight: 600, whiteSpace: "nowrap", background: T.card, borderBottom: `1px solid ${T.border}`, position: "sticky", top: 0 }}>fid</th>
+                  <th
+                    onClick={() => handleSortClick("__fid")}
+                    style={{ padding: "6px 16px", textAlign: "left", color: sortCol === "__fid" ? T.accent : T.textLight, fontWeight: 600, whiteSpace: "nowrap", background: T.card, borderBottom: `1px solid ${T.border}`, position: "sticky", top: 0, cursor: "pointer", userSelect: "none" }}
+                  >
+                    fid{sortCol === "__fid" ? (sortDir === "asc" ? " ▲" : " ▼") : ""}
+                  </th>
                   {cols.map((col) => (
-                    <th key={col} style={{ padding: "6px 16px", textAlign: "left", color: T.textLight, fontWeight: 600, whiteSpace: "nowrap", background: T.card, borderBottom: `1px solid ${T.border}`, position: "sticky", top: 0 }}>{col}</th>
+                    <th
+                      key={col}
+                      onClick={() => handleSortClick(col)}
+                      style={{ padding: "6px 16px", textAlign: "left", color: sortCol === col ? T.accent : T.textLight, fontWeight: 600, whiteSpace: "nowrap", background: T.card, borderBottom: `1px solid ${T.border}`, position: "sticky", top: 0, cursor: "pointer", userSelect: "none" }}
+                    >
+                      {col}{sortCol === col ? (sortDir === "asc" ? " ▲" : " ▼") : ""}
+                    </th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row, i) => (
-                  <tr key={row.__fid}
-                    style={{ background: i % 2 === 1 ? "rgba(0,0,0,0.015)" : "transparent" }}
+                {sortedRows.map((row, i) => (
+                  <tr
+                    key={row.__fid}
+                    onClick={(e) => handleRowClick(row.__fid, e)}
+                    style={{
+                      background: selectedFids.has(row.__fid)
+                        ? "rgba(37,99,235,0.18)"
+                        : i % 2 === 1 ? "rgba(0,0,0,0.02)" : "transparent",
+                      cursor: editMode ? "default" : "pointer",
+                      outline: selectedFids.has(row.__fid) ? `1px solid ${T.accent}` : "none",
+                      outlineOffset: -1,
+                    }}
                   >
                     <td style={{ padding: "6px 16px", color: T.textLight, borderBottom: `1px solid ${T.border}`, whiteSpace: "nowrap", fontFamily: "monospace", fontSize: 11 }}>
                       {row.__fid?.slice(0, 8)}…
@@ -3718,7 +3783,7 @@ function EditModePanel({ forceOpen, onOpen, onClose }: {
 
 // ─── Root FeltUI overlay ──────────────────────────────────────────────────────
 export function FeltUI() {
-  const { viewState, activeDatasetId, datasets, addMapPin, setActiveTool,mapPins, mapContextMenu, setMapContextMenu } = useAppStore();
+  const { viewState, activeDatasetId, datasets, addMapPin, setActiveTool, mapPins, mapContextMenu, setMapContextMenu, setSelectedFids } = useAppStore();
   const [styleLayerId, setStyleLayerId] = useState<string|null>(null);
   const [attrLayerId, setAttrLayerId]   = useState<string|null>(null);
   const [editPanelOpen, setEditPanelOpen] = useState(false);
@@ -3768,7 +3833,7 @@ export function FeltUI() {
     <>
       {/* Attribute table — docked to bottom */}
       <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, zIndex: 30 }}>
-        {attrLayerId && <AttributeTable layerId={attrLayerId} onClose={() => setAttrLayerId(null)} editMode={isEditing}/>}
+        {attrLayerId && <AttributeTable layerId={attrLayerId} onClose={() => { setAttrLayerId(null); setSelectedFids(new Set()); }} editMode={isEditing}/>}
       </div>
 
       {/* Scale bar — bottom left */}
