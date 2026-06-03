@@ -5,6 +5,7 @@ import Map, { Source, Layer, Marker } from "react-map-gl/maplibre";
 import { useAppStore } from "./store";
 import { MapPinsLayer, MeasureOverlay, useMapToolHandler } from "./MapOverlay";
 import type { FilterRule } from "./store";
+import { snapVertex, SNAP_COLORS, SNAP_LABELS, type SnapResult, type SnapType } from "./snapUtils";
 const BASEMAP = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
 const MARTIN_BASE    = "/canvas-api";
 const POINTS_TILES   = `${MARTIN_BASE}/points/{z}/{x}/{y}`;
@@ -468,12 +469,134 @@ function ConfirmBar({ label, onConfirm, onCancel }: {
   );
 }
 
+
+/** Small floating control for snap settings inside the edit toolbar */
+function SnapHUD({
+  enabled, snapMetres, snapTypes, onToggle, onSetMetres, onToggleType,
+}: {
+  enabled: boolean;
+  snapMetres: number;
+  snapTypes: Set<SnapType>;
+  onToggle: () => void;
+  onSetMetres: (n: number) => void;
+  onToggleType: (t: SnapType) => void;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const snapTypeList: { key: SnapType; label: string; color: string }[] = [
+    { key: "vertex",   label: "Vertex",   color: "#22c55e" },
+    { key: "midpoint", label: "Midpoint", color: "#f59e0b" },
+    { key: "segment",  label: "Edge",     color: "#06b6d4" },
+  ];
+
+  return (
+    <div style={{ position: "relative" }}>
+      <button
+        onClick={() => setOpen(o => !o)}
+        title="Snap settings"
+        style={{
+          padding: "7px 10px", background: enabled ? "rgba(34,197,94,0.15)" : "none",
+          border: `1px solid ${enabled ? "#22c55e" : "#3a4255"}`,
+          borderRadius: 7, color: enabled ? "#22c55e" : "#a5adbb",
+          cursor: "pointer", fontSize: 12, fontWeight: 600,
+          display: "flex", alignItems: "center", gap: 5,
+          transition: "all 0.12s",
+        }}
+      >
+        {/* Magnet icon */}
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+          <path d="M3 3h3v7a2 2 0 004 0V3h3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+          <path d="M3 3v2M13 3v2" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+        </svg>
+        Snap {enabled ? "on" : "off"}
+        <svg width="9" height="9" viewBox="0 0 10 10" fill="none"
+          style={{ transform: open ? "rotate(180deg)" : "none", transition: "transform 0.15s" }}>
+          <path d="M2 4l3 3 3-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+        </svg>
+      </button>
+
+      {open && (
+        <div style={{
+          position: "absolute", top: "calc(100% + 8px)", left: "50%",
+          transform: "translateX(-50%)",
+          background: "#0d1117", border: "1px solid #3a4255",
+          borderRadius: 10, padding: "12px 14px",
+          boxShadow: "0 8px 32px rgba(0,0,0,0.6)",
+          minWidth: 200, zIndex: 999,
+          display: "flex", flexDirection: "column", gap: 10,
+        }}>
+          {/* Master toggle */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span style={{ fontSize: 12, color: "#e7eaf0", fontWeight: 600 }}>Snapping</span>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <div
+                onClick={onToggle}
+                style={{
+                  width: 36, height: 20, borderRadius: 999,
+                  background: enabled ? "#22c55e" : "#3a4255",
+                  position: "relative", transition: "background 0.2s", cursor: "pointer",
+                }}
+              >
+                <div style={{
+                  position: "absolute", top: 2, width: 16, height: 16,
+                  borderRadius: "50%", background: "white",
+                  left: enabled ? 18 : 2, transition: "left 0.2s",
+                  boxShadow: "0 1px 3px rgba(0,0,0,0.3)",
+                }}/>
+              </div>
+            </label>
+          </div>
+
+          {/* Snap radius */}
+          {enabled && (
+            <>
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}>
+                  <span style={{ fontSize: 11, color: "#a5adbb" }}>Snap radius</span>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: "#e7eaf0" }}>{snapMetres} m</span>
+                </div>
+                <input
+                  type="range" min={5} max={500} step={5} value={snapMetres}
+                  onChange={e => onSetMetres(Number(e.target.value))}
+                  style={{ width: "100%", accentColor: "#22c55e" }}
+                />
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span style={{ fontSize: 9, color: "#5a6275" }}>5 m</span>
+                  <span style={{ fontSize: 9, color: "#5a6275" }}>500 m</span>
+                </div>
+              </div>
+
+              {/* Snap type toggles */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <span style={{ fontSize: 10, color: "#5a6275", textTransform: "uppercase", letterSpacing: "0.06em" }}>Snap to</span>
+                {snapTypeList.map(({ key, label, color }) => (
+                  <label key={key} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={snapTypes.has(key)}
+                      onChange={() => onToggleType(key)}
+                      style={{ accentColor: color, width: 13, height: 13 }}
+                    />
+                    <div style={{ width: 10, height: 10, borderRadius: key === "vertex" ? 2 : key === "midpoint" ? "50%" : 1, background: color, flexShrink: 0 }}/>
+                    <span style={{ fontSize: 12, color: snapTypes.has(key) ? "#e7eaf0" : "#5a6275" }}>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── EditToolbar ───────────────────────────────────────────────────────────────
 
 function EditToolbar({
   editMode, setEditMode, activeDataset, loadedCount,
   onExitEdit, onLoadFeatures, onMoveMode,
-  canUndo, canRedo, onUndo, onRedo,          // ← NEW
+  canUndo, canRedo, onUndo, onRedo,
+  snapEnabled, snapMetres, snapTypes,
+  onToggleSnap, onSetSnapPx, onToggleSnapType,
 }: {
   editMode: EditMode;
   setEditMode: (m: EditMode) => void;
@@ -482,10 +605,16 @@ function EditToolbar({
   onExitEdit: () => void;
   onLoadFeatures: () => void;
   onMoveMode: () => void;
-  canUndo: boolean;                          // ← NEW
-  canRedo: boolean;                          // ← NEW
-  onUndo: () => void;                        // ← NEW
-  onRedo: () => void;                        // ← NEW
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  snapEnabled: boolean;
+  snapMetres: number;
+  snapTypes: Set<SnapType>;
+  onToggleSnap: () => void;
+  onSetSnapPx: (n: number) => void;
+  onToggleSnapType: (t: SnapType) => void;
 }) {
   if (!activeDataset) return null;
 
@@ -527,6 +656,16 @@ function EditToolbar({
         <button onClick={() => setEditMode("draw-polygon")} style={btn(editMode === "draw-polygon")}>＋ Polygon</button>
       )}
       {/* ↓ ADD HERE — divider then Undo/Redo then Exit */}
+      {/* ── Snap controls ── */}
+      <div style={{ width: 1, height: 20, background: "#3a4255", margin: "0 2px" }} />
+      <SnapHUD
+        enabled={snapEnabled}
+        snapMetres={snapMetres}
+        snapTypes={snapTypes}
+        onToggle={onToggleSnap}
+        onSetMetres={onSetSnapPx}
+        onToggleType={onToggleSnapType}
+      />
       <div style={{ width: 1, height: 20, background: "#3a4255", margin: "0 2px" }} />
       <button
         onClick={onUndo}
@@ -768,12 +907,14 @@ export function MapView() {
   } | null>(null);
 
   const [bufferGeoJSONs, setBufferGeoJSONs] = useState<Record<string, any>>({});
-  // ── Vertex-snapping ───────────────────────────────────────────────────────────
-  const SNAP_PX = 14; // snap radius in screen pixels
+  // ── Vertex snapping state ────────────────────────────────────────────────────
+  const [snapMetres, setSnapMetres]       = useState(20);   // ← metres, not pixels
+  const [snapEnabled, setSnapEnabled]     = useState(true);
+  const [snapTypes, setSnapTypes]         = useState<Set<SnapType>>(
+    new Set(["vertex", "midpoint", "segment"] as SnapType[])
+  );
+  const [snapResult, setSnapResult]       = useState<SnapResult | null>(null);
 
-  const [snapIndicator, setSnapIndicator] = useState<{
-    lng: number; lat: number; snapped: boolean;
-  } | null>(null);
   // Fetch point features for layers that have buffer enabled
   useEffect(() => {
     const bufferLayers = layers.filter(l => l.visible && (l as any).bufferEnabled && (l as any).bufferKm);
@@ -1092,7 +1233,10 @@ export function MapView() {
     if ((localEditMode === "draw-line" || localEditMode === "draw-polygon") && activeDatasetId) {
       if (!info.coordinate) return;
       const [lng, lat] = info.coordinate as [number, number];
-      setDrawVertices((v) => [...v, [lng, lat]]);
+      const _map = mapRef.current?.getMap?.();
+      const _sr = _map ? snapVertex(lng, lat, getAllSnapFeatures(), "", -1, -1, _map, snapMetres, snapTypes) : null;
+      const _sl = _sr?.snapped ? [_sr.lng, _sr.lat] as [number,number] : [lng, lat] as [number,number];
+      setDrawVertices((v) => [...v, _sl]);
       return;
     }
 
@@ -1462,51 +1606,49 @@ export function MapView() {
   }
 
   function handlePointDragEnd(feature: GeoFeature, e: { lngLat: { lng: number; lat: number } }) {
-    const updated = { ...feature, geometry: { type: "Point", coordinates: [e.lngLat.lng, e.lngLat.lat] } };
+    // Snap points to vertices of OTHER features (not itself — points have no rings)
+    const [sLng, sLat] = doSnap(e.lngLat.lng, e.lngLat.lat, feature.id, 0, 0);
+    const updated = { ...feature, geometry: { type: "Point", coordinates: [sLng, sLat] } };
     setEditFeatures((fs) => fs.map((f) => f.id === feature.id ? updated : f));
     stageChange({ kind: feature.id.startsWith("pending-") ? "add" : "edit", feature: updated, table: "points" });
   }
 
+  /**
+   * Collect all snap candidates: edit-layer features PLUS every other
+   * loaded GeoJSON layer (from polygonGeoJSON state).
+   * This is what makes cross-layer snapping work.
+   */
+  function getAllSnapFeatures(): GeoFeature[] {
+    // Start with the active edit layer
+    const all: GeoFeature[] = [...editFeaturesRef.current];
+    // Add features from every other loaded GeoJSON layer
+    for (const fc of Object.values(polygonGeoJSON) as any[]) {
+      if (!fc?.features) continue;
+      for (const f of fc.features) {
+        if (!f?.geometry) continue;
+        // Avoid duplicates (features already in editFeaturesRef)
+        const fid = String(f.id ?? f.properties?._fid ?? "");
+        if (fid && editFeaturesRef.current.some(e => e.id === fid)) continue;
+        all.push({ id: fid || `ref-${Math.random()}`, geometry: f.geometry });
+      }
+    }
+    return all;
+  }
 
-
-  function snapVertex(
-    rawLng: number,
-    rawLat: number,
-    draggingFeatureId: string,
-    draggingRi: number,
-    draggingVi: number,
+  function doSnap(
+    rawLng: number, rawLat: number,
+    draggingFeatureId: string, draggingRi: number, draggingVi: number,
   ): [number, number] {
+    if (!snapEnabled) return [rawLng, rawLat];
     const map = mapRef.current?.getMap?.();
     if (!map) return [rawLng, rawLat];
-
-    const rawPx = map.project([rawLng, rawLat]);
-
-    let bestDist = SNAP_PX;
-    let bestCoord: [number, number] | null = null;
-
-    for (const f of editFeatures) {
-      if (!f.geometry) continue;
-      const isLine = f.geometry.type === "LineString";
-      const isPoly = f.geometry.type === "Polygon";
-      if (!isLine && !isPoly) continue;
-
-      const rings: [number, number][][] = isLine
-        ? [f.geometry.coordinates]
-        : f.geometry.coordinates;
-
-      rings.forEach((ring: [number, number][], ri: number) => {
-        const verts = ring.slice(0, isLine ? ring.length : ring.length - 1);
-        verts.forEach((coord: [number, number], vi: number) => {
-          // Skip the exact vertex being dragged
-          if (f.id === draggingFeatureId && ri === draggingRi && vi === draggingVi) return;
-          const px = map.project([coord[0], coord[1]]);
-          const d = Math.hypot(px.x - rawPx.x, px.y - rawPx.y);
-          if (d < bestDist) { bestDist = d; bestCoord = coord; }
-        });
-      });
-    }
-
-    return bestCoord ?? [rawLng, rawLat];
+    const result = snapVertex(
+        e.lngLat.lng, e.lngLat.lat,
+        getAllSnapFeatures(),
+        f.id, ri, vi,
+        map, snapMetres, snapTypes,
+      );
+    return result.snapped ? [result.lng, result.lat] : [rawLng, rawLat];
   }
 
   function handleVertexDragEnd(
@@ -1514,7 +1656,7 @@ export function MapView() {
     e: { lngLat: { lng: number; lat: number } }
   ) {
     const table   = feature.geometry.type === "LineString" ? "lines" : "polygons";
-    const [finalLng, finalLat] = snapVertex(e.lngLat.lng, e.lngLat.lat, feature.id, ri, vi);
+    const [finalLng, finalLat] = doSnap(e.lngLat.lng, e.lngLat.lat, feature.id, ri, vi);
 
     const newGeom = JSON.parse(JSON.stringify(feature.geometry));
     if (newGeom.type === "LineString") {
@@ -1526,7 +1668,7 @@ export function MapView() {
     const updated = { ...feature, geometry: newGeom };
     setEditFeatures((fs) => fs.map((f) => f.id === feature.id ? updated : f));
     stageChange({ kind: feature.id.startsWith("pending-") ? "add" : "edit", feature: updated, table });
-    setSnapIndicator(null); // clear snap indicator on drop
+    setSnapResult(null); 
   }
   const drawPreviewGeoJSON = useMemo(() => {
     if (drawVertices.length === 0) return null;
@@ -1591,6 +1733,16 @@ export function MapView() {
           canRedo={redoActions.length > 0}
           onUndo={handleUndo}
           onRedo={handleRedo}
+          snapEnabled={snapEnabled}
+          snapMetres={snapMetres}
+          snapTypes={snapTypes}
+          onToggleSnap={() => setSnapEnabled(e => !e)}
+          onSetSnapPx={setSnapMetres}
+          onToggleSnapType={(t) => setSnapTypes(prev => {
+            const next = new Set(prev);
+            next.has(t) ? next.delete(t) : next.add(t);
+            return next;
+          })}
         />
       )}
 
@@ -2033,7 +2185,19 @@ export function MapView() {
               return (
                 <Marker key={f.id} longitude={lng} latitude={lat}
                   draggable={localEditMode === "select" || localEditMode === "move-feature"}
-                  onDragEnd={(e) => handlePointDragEnd(f, e)}
+                  onDrag={(e) => {
+                    if (!snapEnabled) { setSnapResult(null); return; }
+                    const map = mapRef.current?.getMap?.();
+                    if (!map) return;
+                    const result = snapVertex(
+                      e.lngLat.lng, e.lngLat.lat,
+                      getAllSnapFeatures(),
+                      f.id, 0, 0,
+                      map, snapMetres, snapTypes,
+                    );
+                    setSnapResult(result.snapped ? result : null);
+                  }}
+                  onDragEnd={(e) => { handlePointDragEnd(f, e); setSnapResult(null); }}
                   onClick={(e) => { e.originalEvent?.stopPropagation?.(); setSelectedFeature(f); setAttrModalIsNew(false); }}
                 >
                   <div style={{
@@ -2062,13 +2226,20 @@ export function MapView() {
                         longitude={coord[0]}
                         latitude={coord[1]}
                         draggable={localEditMode === "select"}
-                        onDragStart={() => setSnapIndicator(null)}
-                        onDrag={(e) => {                              
-                          const [sLng, sLat] = snapVertex(e.lngLat.lng, e.lngLat.lat, f.id, ri, vi);
-                          const snapped = sLng !== e.lngLat.lng || sLat !== e.lngLat.lat;
-                          setSnapIndicator({ lng: sLng, lat: sLat, snapped });
+                        onDragStart={() => setSnapResult(null)}
+                        onDrag={(e) => {
+                          if (!snapEnabled) { setSnapResult(null); return; }
+                          const map = mapRef.current?.getMap?.();
+                          if (!map) return;
+                          const result = snapVertex(
+                            e.lngLat.lng, e.lngLat.lat,
+                            getAllSnapFeatures(),
+                            f.id, ri, vi,
+                            map, snapMetres, snapTypes,
+                          );
+                          setSnapResult(result.snapped ? result : null);
                         }}
-                        onDragEnd={(e) => { handleVertexDragEnd(f, vi, ri, e); }}  
+                        onDragEnd={(e) => { handleVertexDragEnd(f, vi, ri, e); setSnapResult(null); }} 
                         onClick={(e) => { e.originalEvent?.stopPropagation?.(); setSelectedFeature(f); setAttrModalIsNew(false); }}
                       >
                         <div style={{
@@ -2083,22 +2254,47 @@ export function MapView() {
               })}
           
 
-          {/* ── Snap indicator — shown while dragging near a snappable vertex ── */}
-          {snapIndicator && snapIndicator.snapped && (
-            <Marker
-              longitude={snapIndicator.lng}
-              latitude={snapIndicator.lat}
-              anchor="center"
-            >
-              <div style={{
-                width: 18, height: 18, borderRadius: 4,
-                border: "2.5px solid #22c55e",
-                background: "rgba(34,197,94,0.18)",
-                boxShadow: "0 0 0 3px rgba(34,197,94,0.25), 0 2px 8px rgba(0,0,0,0.4)",
-                pointerEvents: "none",
-              }} />
-            </Marker>
-          )}
+              {/* ── Snap indicator — shown while dragging near a snappable target ── */}
+              {snapResult && snapResult.snapped && snapResult.snapType && (
+                <Marker longitude={snapResult.lng} latitude={snapResult.lat} anchor="center">
+                  <div style={{ pointerEvents: "none", display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+                    {/* Shape varies by snap type */}
+                    {snapResult.snapType === "vertex" && (
+                      <div style={{
+                        width: 18, height: 18, borderRadius: 4,
+                        border: `2.5px solid ${SNAP_COLORS.vertex}`,
+                        background: `${SNAP_COLORS.vertex}22`,
+                        boxShadow: `0 0 0 3px ${SNAP_COLORS.vertex}44, 0 2px 8px rgba(0,0,0,0.4)`,
+                      }}/>
+                    )}
+                    {snapResult.snapType === "midpoint" && (
+                      <div style={{
+                        width: 14, height: 14, borderRadius: "50%",
+                        border: `2.5px solid ${SNAP_COLORS.midpoint}`,
+                        background: `${SNAP_COLORS.midpoint}22`,
+                        boxShadow: `0 0 0 3px ${SNAP_COLORS.midpoint}44, 0 2px 8px rgba(0,0,0,0.4)`,
+                      }}/>
+                    )}
+                    {snapResult.snapType === "segment" && (
+                      <div style={{
+                        width: 18, height: 10, borderRadius: 2,
+                        border: `2px solid ${SNAP_COLORS.segment}`,
+                        background: `${SNAP_COLORS.segment}22`,
+                        boxShadow: `0 0 0 3px ${SNAP_COLORS.segment}44, 0 2px 8px rgba(0,0,0,0.4)`,
+                      }}/>
+                    )}
+                    {/* Label tooltip */}
+                    <div style={{
+                      background: "rgba(0,0,0,0.8)", color: SNAP_COLORS[snapResult.snapType],
+                      fontSize: 9, fontWeight: 700, fontFamily: "'Inter', sans-serif",
+                      padding: "2px 6px", borderRadius: 4, whiteSpace: "nowrap",
+                      border: `1px solid ${SNAP_COLORS[snapResult.snapType]}55`,
+                    }}>
+                      {SNAP_LABELS[snapResult.snapType]}
+                    </div>
+                  </div>
+                </Marker>
+              )}
 
           
 
@@ -2123,15 +2319,30 @@ export function MapView() {
                         longitude={midLng}
                         latitude={midLat}
                         draggable
+                        onDrag={(e) => {
+                          if (!snapEnabled) { setSnapResult(null); return; }
+                          const map = mapRef.current?.getMap?.();
+                          if (!map) return;
+                          // For midpoint drag, use -1 for vi so we don't skip any vertex
+                          const result = snapVertex(
+                            e.lngLat.lng, e.lngLat.lat,
+                            getAllSnapFeatures(),
+                            f.id, ri, -1,
+                            map, snapMetres, snapTypes,
+                          );
+                          setSnapResult(result.snapped ? result : null);
+                        }}
                         onDragEnd={(e) => {
+                          setSnapResult(null);
+                          const [sLng, sLat] = doSnap(e.lngLat.lng, e.lngLat.lat, f.id, ri, -1);
                           // Insert a new vertex between vi and vi+1
                           const table = isLine ? "lines" : "polygons";
                           const newGeom = JSON.parse(JSON.stringify(f.geometry));
                           const insertIdx = vi + 1;
                           if (isLine) {
-                            newGeom.coordinates.splice(insertIdx, 0, [e.lngLat.lng, e.lngLat.lat]);
+                            newGeom.coordinates.splice(insertIdx, 0, [sLng, sLat]);
                           } else {
-                            newGeom.coordinates[ri].splice(insertIdx, 0, [e.lngLat.lng, e.lngLat.lat]);
+                            newGeom.coordinates[ri].splice(insertIdx, 0, [sLng, sLat]);
                           }
                           const updated = { ...f, geometry: newGeom };
                           setEditFeatures((fs) => fs.map((feat) => feat.id === f.id ? updated : feat));
