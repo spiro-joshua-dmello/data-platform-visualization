@@ -723,6 +723,9 @@ function buildMapFilter(datasetId: string, rules: FilterRule[]): any {
     else if (rule.op === "≤")        conditions.push(["<=", getter, Number(rule.val)]);
     else if (rule.op === "contains") conditions.push(["in", rule.val, getter]);
     else if (rule.op === "is empty") conditions.push(["!", ["has", rule.col]]);
+    else if (rule.op === "in" && (rule as any).vals?.length) {
+      conditions.push(["match", getter, (rule as any).vals, true, false]);
+    }
   }
   return conditions.length === 2 ? dsFilter : conditions;
 }
@@ -765,7 +768,12 @@ export function MapView() {
   } | null>(null);
 
   const [bufferGeoJSONs, setBufferGeoJSONs] = useState<Record<string, any>>({});
+  // ── Vertex-snapping ───────────────────────────────────────────────────────────
+  const SNAP_PX = 14; // snap radius in screen pixels
 
+  const [snapIndicator, setSnapIndicator] = useState<{
+    lng: number; lat: number; snapped: boolean;
+  } | null>(null);
   // Fetch point features for layers that have buffer enabled
   useEffect(() => {
     const bufferLayers = layers.filter(l => l.visible && (l as any).bufferEnabled && (l as any).bufferKm);
@@ -1459,20 +1467,67 @@ export function MapView() {
     stageChange({ kind: feature.id.startsWith("pending-") ? "add" : "edit", feature: updated, table: "points" });
   }
 
-  function handleVertexDragEnd(feature: GeoFeature, vi: number, ri: number, e: { lngLat: { lng: number; lat: number } }) {
+
+
+  function snapVertex(
+    rawLng: number,
+    rawLat: number,
+    draggingFeatureId: string,
+    draggingRi: number,
+    draggingVi: number,
+  ): [number, number] {
+    const map = mapRef.current?.getMap?.();
+    if (!map) return [rawLng, rawLat];
+
+    const rawPx = map.project([rawLng, rawLat]);
+
+    let bestDist = SNAP_PX;
+    let bestCoord: [number, number] | null = null;
+
+    for (const f of editFeatures) {
+      if (!f.geometry) continue;
+      const isLine = f.geometry.type === "LineString";
+      const isPoly = f.geometry.type === "Polygon";
+      if (!isLine && !isPoly) continue;
+
+      const rings: [number, number][][] = isLine
+        ? [f.geometry.coordinates]
+        : f.geometry.coordinates;
+
+      rings.forEach((ring: [number, number][], ri: number) => {
+        const verts = ring.slice(0, isLine ? ring.length : ring.length - 1);
+        verts.forEach((coord: [number, number], vi: number) => {
+          // Skip the exact vertex being dragged
+          if (f.id === draggingFeatureId && ri === draggingRi && vi === draggingVi) return;
+          const px = map.project([coord[0], coord[1]]);
+          const d = Math.hypot(px.x - rawPx.x, px.y - rawPx.y);
+          if (d < bestDist) { bestDist = d; bestCoord = coord; }
+        });
+      });
+    }
+
+    return bestCoord ?? [rawLng, rawLat];
+  }
+
+  function handleVertexDragEnd(
+    feature: GeoFeature, vi: number, ri: number,
+    e: { lngLat: { lng: number; lat: number } }
+  ) {
     const table   = feature.geometry.type === "LineString" ? "lines" : "polygons";
+    const [finalLng, finalLat] = snapVertex(e.lngLat.lng, e.lngLat.lat, feature.id, ri, vi);
+
     const newGeom = JSON.parse(JSON.stringify(feature.geometry));
     if (newGeom.type === "LineString") {
-      newGeom.coordinates[vi] = [e.lngLat.lng, e.lngLat.lat];
+      newGeom.coordinates[vi] = [finalLng, finalLat];
     } else {
-      newGeom.coordinates[ri][vi] = [e.lngLat.lng, e.lngLat.lat];
-      if (vi === 0) newGeom.coordinates[ri][newGeom.coordinates[ri].length - 1] = [e.lngLat.lng, e.lngLat.lat];
+      newGeom.coordinates[ri][vi] = [finalLng, finalLat];
+      if (vi === 0) newGeom.coordinates[ri][newGeom.coordinates[ri].length - 1] = [finalLng, finalLat];
     }
     const updated = { ...feature, geometry: newGeom };
     setEditFeatures((fs) => fs.map((f) => f.id === feature.id ? updated : f));
     stageChange({ kind: feature.id.startsWith("pending-") ? "add" : "edit", feature: updated, table });
+    setSnapIndicator(null); // clear snap indicator on drop
   }
-
   const drawPreviewGeoJSON = useMemo(() => {
     if (drawVertices.length === 0) return null;
     const features: any[] = [];
@@ -1655,6 +1710,7 @@ export function MapView() {
                   if (rule.op === "≤")        return Number(v) <= Number(rule.val);
                   if (rule.op === "contains") return String(v ?? "").includes(rule.val);
                   if (rule.op === "is empty") return !v || v === "";
+                  if (rule.op === "in")       return (rule.vals?.length ?? 0) > 0 ? (rule.vals!).includes(String(v ?? "")) : false;
                   return true;
                 })
               ),
@@ -2001,9 +2057,18 @@ export function MapView() {
                 return rings.flatMap((ring: [number, number][], ri: number) =>
                   ring.slice(0, isLine ? ring.length : ring.length - 1)
                     .map((coord: [number, number], vi: number) => (
-                      <Marker key={`${f.id}-${ri}-${vi}`} longitude={coord[0]} latitude={coord[1]}
+                      <Marker
+                        key={`${f.id}-${ri}-${vi}`}
+                        longitude={coord[0]}
+                        latitude={coord[1]}
                         draggable={localEditMode === "select"}
-                        onDragEnd={(e) => handleVertexDragEnd(f, vi, ri, e)}
+                        onDragStart={() => setSnapIndicator(null)}
+                        onDrag={(e) => {                              
+                          const [sLng, sLat] = snapVertex(e.lngLat.lng, e.lngLat.lat, f.id, ri, vi);
+                          const snapped = sLng !== e.lngLat.lng || sLat !== e.lngLat.lat;
+                          setSnapIndicator({ lng: sLng, lat: sLat, snapped });
+                        }}
+                        onDragEnd={(e) => { handleVertexDragEnd(f, vi, ri, e); }}  
                         onClick={(e) => { e.originalEvent?.stopPropagation?.(); setSelectedFeature(f); setAttrModalIsNew(false); }}
                       >
                         <div style={{
@@ -2018,7 +2083,23 @@ export function MapView() {
               })}
           
 
-          
+          {/* ── Snap indicator — shown while dragging near a snappable vertex ── */}
+          {snapIndicator && snapIndicator.snapped && (
+            <Marker
+              longitude={snapIndicator.lng}
+              latitude={snapIndicator.lat}
+              anchor="center"
+            >
+              <div style={{
+                width: 18, height: 18, borderRadius: 4,
+                border: "2.5px solid #22c55e",
+                background: "rgba(34,197,94,0.18)",
+                boxShadow: "0 0 0 3px rgba(34,197,94,0.25), 0 2px 8px rgba(0,0,0,0.4)",
+                pointerEvents: "none",
+              }} />
+            </Marker>
+          )}
+
           
 
           {/* Midpoint ghost handles — drag to insert a new vertex */}

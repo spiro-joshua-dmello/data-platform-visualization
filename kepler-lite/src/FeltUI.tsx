@@ -6,6 +6,9 @@ import { ProjectsPanel } from "./panels/ProjectsPanel";
 import AthenaPanel from "./panels/AthenaPanel";
 const API = "/canvas-api";
 import SheetsPanel from "./panels/SheetsPanel";
+import { StatisticsTab } from "./panels/StatisticsTab";
+import { LayerChartList } from "./panels/LayerCharts";
+import { LayerChartsStore } from "./panels/LayerCharts";
 
 // ─── Basemap definitions (mirror of MapView for display) ─────────────────────
 const BASEMAP_OPTIONS: { id: string; label: string; preview: string }[] = [
@@ -535,11 +538,11 @@ function LayerLegend({ layer, ds }: { layer: any; ds: any }) {
 // ─── Layer Context Menu ───────────────────────────────────────────────────────
 function LayerContextMenu({
   x, y, layer, ds, editMode,
-  onClose, onZoom, onStyle, onAttrTable, onDelete,
+  onClose, onZoom, onStyle, onAttrTable, onStats, onDelete,
 }: {
   x: number; y: number; layer: any; ds: any; editMode: boolean;
   onClose: () => void; onZoom: () => void; onStyle: () => void;
-  onAttrTable: () => void; onDelete: () => void;
+  onAttrTable: () => void; onStats: () => void; onDelete: () => void;
 }) {
   useEffect(() => {
     const close = () => onClose();
@@ -626,6 +629,15 @@ function LayerContextMenu({
       label: "Style layer",
       icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="2" y="2" width="12" height="3" rx="1" fill="currentColor" opacity="0.9"/><rect x="2" y="6.5" width="12" height="3" rx="1" fill="currentColor" opacity="0.6"/><rect x="2" y="11" width="12" height="3" rx="1" fill="currentColor" opacity="0.3"/></svg>,
       onClick: () => { onStyle(); onClose(); },
+    },
+    {
+      label: "Prepare statistics",
+      icon: <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <rect x="1" y="9" width="3" height="6" rx="1" fill="currentColor" opacity="0.7"/>
+              <rect x="6" y="5" width="3" height="10" rx="1" fill="currentColor"/>
+              <rect x="11" y="2" width="3" height="13" rx="1" fill="currentColor" opacity="0.8"/>
+            </svg>,
+      onClick: () => { onStats(); onClose(); },
     },
     {
       label: "Attribute table",
@@ -842,7 +854,7 @@ function MapContextMenu({
 }
 
 // ─── Icon button ──────────────────────────────────────────────────────────────
-function IconBtn({ onClick, title, children, danger = false, active = false }: {
+export function IconBtn({ onClick, title, children, danger = false, active = false }: {
   onClick: () => void; title?: string; children: React.ReactNode;
   danger?: boolean; active?: boolean;
 }) {
@@ -913,7 +925,7 @@ function Toggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean
 }
 
 // ─── Card ─────────────────────────────────────────────────────────────────────
-function Card({ children, style = {} }: { children: React.ReactNode; style?: React.CSSProperties }) {
+export function Card({ children, style = {} }: { children: React.ReactNode; style?: React.CSSProperties }) {
   return (
     <div style={{
       background: T.card, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)",
@@ -1212,10 +1224,11 @@ function MapToolbar() {
 }
 
 // ─── Legend Panel ─────────────────────────────────────────────────────────────
-function LegendPanel({ onStyleLayer, onShowAttrTable, editMode }: {
+function LegendPanel({ onStyleLayer, onShowAttrTable, editMode, onStatsLayer }: {
   onStyleLayer: (id: string) => void;
   onShowAttrTable: (id: string) => void;
   editMode: boolean;
+  onStatsLayer: (id: string) => void;
 }) {
   const { layers, datasets, updateLayer, removeLayer, removeDataset, setZoomTarget, reorderLayer } = useAppStore();
   const [minimized, setMinimized] = useState(false);
@@ -1259,8 +1272,11 @@ function LegendPanel({ onStyleLayer, onShowAttrTable, editMode }: {
                 onStyleLayer={onStyleLayer} onShowAttrTable={onShowAttrTable}
                 editMode={editMode} setZoomTarget={setZoomTarget}
                 reorderLayer={reorderLayer}
+                onStatsLayer={onStatsLayer}
               />
-            : <NotesTab />
+            : tab === "notes"
+            ? <NotesTab />
+            : <ChartsPanel />
           }
         </div>
       )}
@@ -1269,7 +1285,7 @@ function LegendPanel({ onStyleLayer, onShowAttrTable, editMode }: {
 }
 
 // ─── Layers Tab ───────────────────────────────────────────────────────────────
-function LayersTab({ layers, datasets, updateLayer, removeLayer, removeDataset, onStyleLayer, onShowAttrTable, editMode, setZoomTarget }: any) {
+function LayersTab({ layers, datasets, updateLayer, removeLayer, removeDataset, onStyleLayer, onShowAttrTable, editMode, setZoomTarget, reorderLayer, onStatsLayer }: any) {
   const [hovId, setHovId] = useState<string|null>(null);
   const [deleting, setDeleting] = useState<string|null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
@@ -1316,6 +1332,7 @@ function LayersTab({ layers, datasets, updateLayer, removeLayer, removeDataset, 
           onZoom={() => handleZoom(ctxLayer, ctxDs)}
           onStyle={() => onStyleLayer(ctxLayer.id)}
           onAttrTable={() => onShowAttrTable(ctxLayer.id)}
+          onStats={() => onStatsLayer(ctxLayer.id)} 
           onDelete={() => handleDelete(ctxLayer)}
         />
       )}
@@ -1456,6 +1473,11 @@ function LayersTab({ layers, datasets, updateLayer, removeLayer, removeDataset, 
 
             {/* Symbology legend */}
             <LayerLegend layer={layer} ds={ds} />
+            <LayerChartList
+              layerId={layer.id}
+              datasetId={layer.datasetId}
+              onEditChart={() => onStatsLayer(layer.id)}
+            />
           </div>
         );
       })}
@@ -1665,10 +1687,12 @@ function NotesTab() {
 
 // ─── Style Dialog ─────────────────────────────────────────────────────────────
 
-function StyleDialog({ layerId, onClose }: { layerId: string; onClose: () => void }) {
+function StyleDialog({ layerId, onClose, initialTab = "style" }: {
+  layerId: string; onClose: () => void; initialTab?: "style"|"filter"|"stats";
+}) {
   const { layers, datasets, updateLayer } = useAppStore();
   const [minimized, setMinimized] = useState(false);
-  const [tab, setTab] = useState<"style"|"filter">("style");
+  const [tab, setTab] = useState<"style"|"filter"|"stats">(initialTab);
   const layer = layers.find((l) => l.id === layerId);
   if (!layer) return null;
 
@@ -1729,14 +1753,14 @@ function StyleDialog({ layerId, onClose }: { layerId: string; onClose: () => voi
         <>
           {/* Tabs — now just "style" and "filter" */}
           <div style={{ display: "flex", borderBottom: `1px solid ${T.border}` }}>
-            {(["style","filter"] as const).map((t) => (
+            {(["style","filter","stats"] as const).map((t) => (
               <button key={t} onClick={() => setTab(t)} style={{
                 flex: 1, padding: "8px 0", background: "none", border: "none", cursor: "pointer",
                 fontSize: 11, fontWeight: 600, fontFamily: T.font, textTransform: "capitalize",
                 color: tab === t ? T.text : T.textMuted,
                 borderBottom: `2px solid ${tab === t ? T.text : "transparent"}`,
                 marginBottom: -1, transition: "color 0.15s",
-              }}>{t === "style" ? "Style" : "Filter"}</button>
+              }}>{t === "style" ? "Style" : t === "filter" ? "Filter" : "Statistics"}</button>
             ))}
           </div>
 
@@ -1749,6 +1773,20 @@ function StyleDialog({ layerId, onClose }: { layerId: string; onClose: () => voi
             />
           )}
           {tab === "filter" && <FilterTab layer={layer} updateLayer={updateLayer}/>}
+          {tab === "stats" && (() => {
+            const editing = LayerChartsStore.getEditing();
+            const initialChart = editing?.datasetId === layer.datasetId ? editing : undefined;
+            return (
+              <StatisticsTab
+                datasetId={layer.datasetId}
+                initialChart={initialChart}
+                onPublish={(chart) => {
+                  LayerChartsStore.setEditing(layer.datasetId, null);
+                  LayerChartsStore.add(layerId, { ...chart, datasetId: layer.datasetId });
+                }}
+              />
+            );
+          })()}
         </>
       )}
     </Card>
@@ -3785,6 +3823,8 @@ function EditModePanel({ forceOpen, onOpen, onClose }: {
 export function FeltUI() {
   const { viewState, activeDatasetId, datasets, addMapPin, setActiveTool, mapPins, mapContextMenu, setMapContextMenu, setSelectedFids } = useAppStore();
   const [styleLayerId, setStyleLayerId] = useState<string|null>(null);
+  const [statsLayerId, setStatsLayerId] = useState<string|null>(null);
+  const [statsInitialTab, setStatsInitialTab] = useState<"style"|"filter"|"stats">("stats");
   const [attrLayerId, setAttrLayerId]   = useState<string|null>(null);
   const [editPanelOpen, setEditPanelOpen] = useState(false);
   const [basemapOpen, setBasemapOpen]   = useState(false);
@@ -3793,15 +3833,30 @@ export function FeltUI() {
 
   const closeAllPanels = useCallback(() => {
     setStyleLayerId(null);
+    setStatsLayerId(null);
     setEditPanelOpen(false);
     setBasemapOpen(false);
   }, []);
 
-  const handleStyle = useCallback((id: string) => {
-    const isToggleOff = styleLayerId === id;
+
+  const [styleInitialTab, setStyleInitialTab] = useState<"style"|"filter"|"stats">("style");
+ 
+  const handleStyle = useCallback((rawId: string) => {
+    const isStats = rawId.endsWith("|stats");
+    const id = isStats ? rawId.replace("|stats", "") : rawId;
+    const isToggleOff = styleLayerId === id && !isStats;
     closeAllPanels();
-    if (!isToggleOff) setStyleLayerId(id);
+    if (!isToggleOff) {
+      setStyleLayerId(id);
+      setStyleInitialTab(isStats ? "stats" : "style");
+    }
   }, [styleLayerId, closeAllPanels]);
+
+  const handleStats = useCallback((id: string) => {
+    const isToggleOff = statsLayerId === id;
+    closeAllPanels();
+    if (!isToggleOff) { setStatsLayerId(id); setStatsInitialTab("stats"); }
+  }, [statsLayerId, closeAllPanels]);
 
   const handleEditOpen = useCallback(() => {
     closeAllPanels();
@@ -3857,15 +3912,20 @@ export function FeltUI() {
       </div>
       {/* Legend panel — bottom left, above scale bar */}
       <div style={{ position: "absolute", bottom: attrH + 72, left: 16, zIndex: 20, transition: "bottom 0.25s ease" }}>
-        <LegendPanel onStyleLayer={handleStyle} onShowAttrTable={handleAttr} editMode={isEditing}/>
+        <LegendPanel onStyleLayer={handleStyle} onShowAttrTable={handleAttr} onStatsLayer={handleStats} editMode={isEditing}/>
       </div>
 
       {/* Style dialog — right side */}
-      {styleLayerId && (
+      {(styleLayerId || statsLayerId) && (
         <div style={{ position: "absolute", top: 64, right: 16, zIndex: 20 }}>
-          <StyleDialog layerId={styleLayerId} onClose={() => setStyleLayerId(null)}/>
+          <StyleDialog
+            layerId={styleLayerId ?? statsLayerId!}
+            onClose={() => { setStyleLayerId(null); setStatsLayerId(null); }}
+            initialTab={statsLayerId ? "stats" : "style"}
+          />
         </div>
       )}
+
 
       {/* Toolbar — top centre */}
       <div style={{ position: "absolute", top: 16, left: "50%", transform: "translateX(-50%)", zIndex: 25, pointerEvents: "auto" }}>
